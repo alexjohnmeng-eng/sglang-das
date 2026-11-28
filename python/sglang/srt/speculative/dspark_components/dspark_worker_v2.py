@@ -9,6 +9,7 @@ import torch
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.dspark_cp_projection import install_raw_projector
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.layers.moe.utils import (
     speculative_moe_a2a_backend_context,
@@ -761,6 +762,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        install_raw_projector(
+            target_model=self.target_worker.model_runner.model,
+            draft_model=self.draft_model,
+            enabled=envs.SGLANG_DSV41_CP_DSPARK_MAIN_PROJ.get(),
+            is_pd_prefill=self._is_pd_prefill,
+            is_dsv4=self._draft_is_moe,
+            pp_size=self.ps.pp_size,
+        )
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,
@@ -1125,17 +1134,33 @@ class DSparkWorkerV2(BaseSpecWorker):
             and self._draft_is_moe
             and self.ps.pp_size > 1
         )
+        raw_cp_projected = bool(
+            getattr(logits_output, "dspark_context_is_raw_projected", False)
+        )
+        if raw_cp_projected and (hcu_pp_context or self.ps.pp_size != 1):
+            raise RuntimeError("CP raw DSpark context is restricted to PP1")
+        if raw_cp_projected and target_hidden_is_projected:
+            raise RuntimeError("DSpark raw and normalized context markers conflict")
         if not hcu_pp_context:
             if not has_local_target_hidden:
                 raise RuntimeError("DSpark prefill requires target hidden states.")
-            self._kv_injector.inject_target_hidden(
-                target_hidden=target_hidden,
-                cache_loc=cache_loc,
-                positions=positions,
-                state_slot=state_slot,
-                final_pos=final_pos,
-                target_hidden_is_projected=target_hidden_is_projected,
-            )
+            if raw_cp_projected:
+                self._kv_injector.inject_projected_context(
+                    projected_context=target_hidden,
+                    cache_loc=cache_loc,
+                    positions=positions,
+                    state_slot=state_slot,
+                    final_pos=final_pos,
+                )
+            else:
+                self._kv_injector.inject_target_hidden(
+                    target_hidden=target_hidden,
+                    cache_loc=cache_loc,
+                    positions=positions,
+                    state_slot=state_slot,
+                    final_pos=final_pos,
+                    target_hidden_is_projected=target_hidden_is_projected,
+                )
         elif self._use_full_projection_prefill:
             if not has_local_target_hidden or output_pp_proxy_tensors is not None:
                 raise RuntimeError(
@@ -1200,6 +1225,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         if logits_output is not None:
+            logits_output.dspark_context_is_raw_projected = False
             logits_output.hidden_states = None
             logits_output.hidden_states_token_indices = None
 

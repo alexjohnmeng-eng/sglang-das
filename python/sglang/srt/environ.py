@@ -1947,6 +1947,8 @@ class Envs:
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
     SGLANG_DSV4_FUSE_MHC_REPEAT_CP_SPLIT = EnvBool(True)
     SGLANG_DSV4_CP_OUTPUT_INPLACE = EnvBool(True)
+    # Experimental CP-local DSpark raw main_proj; eager PP1 prefill only.
+    SGLANG_DSV41_CP_DSPARK_MAIN_PROJ = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Store the DSV4 C4 indexer K cache as signed INT8 plus one FP32 scale
     # per token on HCU gfx936. The packed page ABI remains 132 bytes/token.

@@ -77,6 +77,9 @@ from sglang.srt.layers.aux_hidden_states import (
     pack_aux_hidden_states,
 )
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.dspark_cp_projection import (
+    CPProjectionFacts, RawDSparkContext, can_project_cp_context, project_and_gather,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_full_sequence_states,
     cp_materialize_global_token_order,
@@ -4851,7 +4854,43 @@ class DeepseekV4Model(nn.Module):
             hidden_states = gather_output(
                 hidden_states, self.cp_size, forward_batch, stream
             )
-            if capture_dspark:
+            raw_cp_context = False
+            projector = getattr(self, "_dspark_cp_raw_projector", None)
+            if (capture_dspark and projector is not None
+                    and envs.SGLANG_DSV41_CP_DSPARK_MAIN_PROJ.get()):
+                # Facts are CPU shape/configuration data; every CP rank must agree.
+                packed_local = pack_aux_hidden_states(pd_aux_hidden)
+                with torch.cuda.device(packed_local.device):
+                    props = torch.cuda.get_device_properties(packed_local.device)
+                    capturing = torch.cuda.is_current_stream_capturing()
+                facts = CPProjectionFacts(
+                    enabled=True, hip=_is_hip,
+                    gfx936=getattr(props, "gcnArchName", "").split(":")[0] == "gfx936",
+                    prefill=get_disagg().disaggregation_mode == "prefill",
+                    pure_extend=forward_batch.forward_mode.is_extend_without_speculative(),
+                    full_capture=forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL,
+                    pp_size=self.pp_group.world_size, cp_size=self.cp_size,
+                    cp_v2=cp_v2_active, tbo=run_tbo, capturing=capturing,
+                    round_robin=is_dsa_prefill_cp_round_robin_split(),
+                    tail=tail is not None,
+                    gather_index=getattr(forward_batch.attn_cp_metadata, "gather_index", None) is not None,
+                    local_rows=packed_local.shape[0], feature_width=packed_local.shape[-1],
+                    features=len(dspark_layers_to_capture),
+                    expected_features=self._dspark_cp_raw_feature_count,
+                    hidden=self.config.hidden_size,
+                    bf16=packed_local.dtype == torch.bfloat16,
+                    return_logprob=forward_batch.return_logprob,
+                    internal_capture=getattr(forward_batch, "pd_hidden_capture_layer_ids", None) is not None,
+                    capture_ids_match=tuple(dspark_layers_to_capture) == self._dspark_cp_raw_capture_ids,
+                )
+                if can_project_cp_context(facts):
+                    pd_aux_hidden = project_and_gather(
+                        packed_local, projector,
+                        lambda value: gather_output(value, self.cp_size, forward_batch, stream),
+                        hidden=self.config.hidden_size, cp_size=self.cp_size,
+                    )
+                    raw_cp_context = True
+            if capture_dspark and not raw_cp_context:
                 pd_aux_hidden = (
                     [
                         gather_output(aux, self.cp_size, forward_batch, stream)
@@ -5563,12 +5602,19 @@ class DeepseekV4ForCausalLM(nn.Module):
             not forward_batch.encoder_swa_replay
             and getattr(forward_batch, "pd_hidden_capture_layer_ids", None) is not None
         )
+        raw_cp_context = False
         if has_pd_hidden_capture:
             hidden_states, pd_aux_hidden_states = hidden_states
+            if isinstance(pd_aux_hidden_states, RawDSparkContext):
+                pd_aux_hidden_states = pd_aux_hidden_states.tensor
+                raw_cp_context = True
             if capture_aux_hidden_states:
                 aux_hidden_states = pack_aux_hidden_states(pd_aux_hidden_states)
         elif capture_aux_hidden_states:
             hidden_states, captured_aux_hidden_states = hidden_states
+            if isinstance(captured_aux_hidden_states, RawDSparkContext):
+                captured_aux_hidden_states = captured_aux_hidden_states.tensor
+                raw_cp_context = True
             aux_hidden_states = pack_aux_hidden_states(captured_aux_hidden_states)
             # Eager/static forward-batch wrappers can preserve the global
             # DSpark capture plan while omitting the per-request PD marker.
@@ -5648,6 +5694,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                 if packed_pd_aux_hidden.ndim == 3
                 else packed_pd_aux_hidden
             )
+        output.dspark_context_is_raw_projected = raw_cp_context
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:

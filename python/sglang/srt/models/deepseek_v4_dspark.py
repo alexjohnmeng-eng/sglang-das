@@ -24,6 +24,7 @@ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled
 from sglang.srt.layers.quantization import dsv41_channelwise_fp8 as channelwise_fp8
@@ -1086,6 +1087,20 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.lm_head = None
         del stage0
         torch.cuda.empty_cache()
+
+    def supports_cp_raw_projection(self) -> bool:
+        proj = self.stages[0].main_proj
+        return (isinstance(proj.quant_method, UnquantizedLinearMethod)
+                and proj.weight.is_cuda and proj.weight.dtype == torch.bfloat16
+                and tuple(proj.weight.shape) == (5120, 15360)
+                and getattr(proj, "bias", None) is None)
+
+    def project_target_hidden_raw(self, main_hidden: torch.Tensor) -> torch.Tensor:
+        """BF16 main_proj output, before the one downstream main_norm."""
+        if not self.supports_cp_raw_projection():
+            raise RuntimeError("CP DSpark projection requires unquantized BF16 main_proj")
+        projected, _ = self.stages[0].main_proj(main_hidden)
+        return projected
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
         projected, _ = self.stages[0].main_proj(main_hidden)

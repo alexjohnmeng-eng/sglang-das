@@ -175,6 +175,9 @@ class LogitsProcessorOutput:
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
 
+    # Internal DSpark P-worker context: main_proj has run, main_norm has not.
+    dspark_context_is_raw_projected: bool = False
+
     # Draft decode VP returns a deterministic top-1 proposal without full logits.
     draft_top1_token_ids: Optional[torch.Tensor] = None
     draft_top1_probs: Optional[torch.Tensor] = None
