@@ -6799,10 +6799,30 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace[n_compressed:]
 
         swa_token_ids = cache.swa_token_ids
+        fused_swa_done = False
         if is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool):
-            swa_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
-                layer_id, swa_token_ids, family="swa"
-            )
+            if (
+                _is_hcu
+                and envs.SGLANG_DSV41_FUSED_SWA_REMAP_DEQUANT.get()
+                and 0 < swa_token_ids.numel() <= 4096
+                and token_to_kv_pool.get_swa_key_layout() is KVLayout.V4
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                read_args = token_to_kv_pool.fused_swa_read_args(layer_id)
+                if read_args is not None:
+                    from sglang.kernels.ops.attention.dsv4.fused_swa_remap import (
+                        fused_swa_remap_dequant,
+                    )
+                    swa_buffer, selected_pages, swa_page_size, max_pages = read_args
+                    fused_swa_remap_dequant(
+                        swa_buffer, swa_token_ids, selected_pages,
+                        swa_page_size, max_pages, out=swa_slice,
+                    )
+                    fused_swa_done = True
+            if not fused_swa_done:
+                swa_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
+                    layer_id, swa_token_ids, family="swa"
+                )
             if flat_token_ids is not None:
                 flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
                     layer_id, flat_token_ids, family="extra"
@@ -6841,12 +6861,13 @@ class DeepseekV4AttnBackend(
                     compressed_slice,
                     extra_page_size,
                 )
-            dsv4_dequantize_k_cache_paged_out(
-                token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
-                swa_token_ids,
-                swa_slice,
-                cache.swa_page_size,
-            )
+            if not fused_swa_done:
+                dsv4_dequantize_k_cache_paged_out(
+                    token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
+                    swa_token_ids,
+                    swa_slice,
+                    cache.swa_page_size,
+                )
         else:
             if compressed_slice is not None and not selected_topk:
                 dequantize_k_cache_paged(
@@ -6857,13 +6878,14 @@ class DeepseekV4AttnBackend(
                     layout=extra_k_layout,
                     valid_count=compressed_valid_count,
                 )
-            dequantize_k_cache_paged(
-                token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-                swa_token_ids,
-                page_size=cache.swa_page_size,
-                out=swa_slice,
-                layout=swa_k_layout,
-            )
+            if not fused_swa_done:
+                dequantize_k_cache_paged(
+                    token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
+                    swa_token_ids,
+                    page_size=cache.swa_page_size,
+                    out=swa_slice,
+                    layout=swa_k_layout,
+                )
         kv = workspace
 
         if cos_sin_cache is not None:

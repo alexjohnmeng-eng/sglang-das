@@ -1077,6 +1077,8 @@ class Envs:
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(False)
 
     SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED = EnvBool(False)
+    # Experimental eager gfx936 V4 SWA remap + dequant fusion; default off.
+    SGLANG_DSV41_FUSED_SWA_REMAP_DEQUANT = EnvBool(False)
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)

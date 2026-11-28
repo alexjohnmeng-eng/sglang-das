@@ -1047,6 +1047,23 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             return self._swa_remapped_indices
         return indices
 
+    def fused_swa_read_args(self, layer_id: int):
+        """Return dynamic compact-page metadata, or None for generic fallback.
+
+        Dynamic pages are sorted unique nonzero results (or arange). No device
+        synchronization or new allocation is required to expose this metadata.
+        """
+        if self._swa_remapped_layer_id != layer_id:
+            return None
+        selected_cache = self._batch_active_pages["swa"]
+        selected = selected_cache.selected_pages
+        pool = self._swa_read_pool()
+        if (selected is None or selected_cache.static_selected_pages
+                or pool.page_size != 64 or selected.numel() > 65535):
+            return None
+        return (self._get_staging_buffer("swa"), selected, pool.page_size,
+                self._pool_num_pages(pool))
+
     def remap_flat_token_ids_for_read(self, layer_id: int, indices, *, family: str):
         """Map HCU sparse-prefill dequantization IDs into compact read pages.
 
