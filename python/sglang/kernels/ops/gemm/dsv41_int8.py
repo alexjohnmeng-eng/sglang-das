@@ -358,6 +358,14 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  # Bound the quantized-input and INT32 accumulator scratch for large prefill.
  # Quantization reduces across K only; partitioning M keeps all arithmetic intact.
  m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
+ # Opt in only for measured eager CP8 wo_a shapes; keep the original quantizer.
+ if (os.environ.get('SGLANG_DSV41_WOA_INT8_FUSED','0')=='1'
+     and role=='wo_a' and m_tile==2048
+     and not torch.cuda.is_current_stream_capturing()):
+  from sglang.kernels.ops.gemm.woa_int8 import can_use_woa_int8,woa_int8
+  if can_use_woa_int8(x,w,s,g,n,dt):
+   return woa_int8(x,w,s)
+
  if m_tile>0 and m>m_tile and role=='wo_a':
   y=torch.empty((m,g,n),device=x.device,dtype=dt)
   for start in range(0,m,m_tile):
