@@ -338,6 +338,26 @@ def _interleave_cp_output(output_tensor, cp_size):
     uses this helper. Bounded-replay gather_index retains its compact selection.
     """
     if _use_inplace_cp_output(output_tensor):
+        import os
+        rows = output_tensor.shape[0]
+        # Power-of-two rows already use LightOp's efficient short-cycle kernel.
+        # The measured non-power-of-two CP8 shapes can otherwise contain cycles
+        # thousands of rows long. Bound scratch to one saved row per short segment.
+        if (
+            os.getenv("SGLANG_DSV41_CP_OUTPUT_SEGMENTED", "0") == "1"
+            and cp_size == 8
+            and rows in (24576, 30720)
+            and output_tensor.dtype == torch.bfloat16
+            and output_tensor.is_contiguous()
+            and output_tensor.numel() // rows in (512, 5120, 15360)
+            and not output_tensor.requires_grad
+            and output_tensor.data_ptr() % 4 == 0
+            and torch.cuda.get_device_properties(output_tensor.device).gcnArchName.split(":")[0] == "gfx936"
+        ):
+            from sglang.kernels.ops.communication.cp_output_segmented import (
+                interleave_cp_output_segmented_,
+            )
+            return interleave_cp_output_segmented_(output_tensor, cp_size)
         from lightop.attention.cp_output import interleave_cp_output_
 
         return interleave_cp_output_(output_tensor, cp_size)

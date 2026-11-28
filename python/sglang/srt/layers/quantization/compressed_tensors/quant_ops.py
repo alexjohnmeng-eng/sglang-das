@@ -66,6 +66,16 @@ def triton_scaled_mm(
     bias: Optional[torch.Tensor] = None,
     best_config: Optional[list] = None,
 ) -> torch.Tensor:
+    # Keep LightOp's input quantization; specialize only the measured CP8 WQB.
+    import os
+    if _is_hcu and best_config is None and os.getenv("SGLANG_DSV41_WQB_INT8_FUSED", "0") == "1":
+        from sglang.kernels.ops.gemm.wqb_int8 import can_use_wqb_int8, wqb_int8
+        if (
+            can_use_wqb_int8(a, b, scale_a, scale_b, out_dtype, bias)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return wqb_int8(a, b, scale_a, scale_b)
+
     # w8a8 decode with small M is not covered by the smooth GEMM tuning table;
     # explicit slide values avoid excessive padding in the default heuristic.
     if (
