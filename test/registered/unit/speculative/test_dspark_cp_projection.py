@@ -58,12 +58,15 @@ class TestProjectionContract(unittest.TestCase):
                        tail=True, gather_index=True, local_rows=1024,
                        feature_width=10240, features=2, expected_features=2,
                        hidden=4096, bf16=False, return_logprob=True,
-                       internal_capture=False, capture_ids_match=False)
+                       capture_ids_match=False)
         for field, value in changes.items():
             with self.subTest(field=field):
                 self.assertFalse(can_project_cp_context(replace(good, **{field: value})))
         for rows in (2048, 3072, 3840):
             self.assertTrue(can_project_cp_context(replace(good, local_rows=rows)))
+        # Static/eager wrappers can omit the request marker while retaining the
+        # model capture plan and exact layer IDs.
+        self.assertTrue(can_project_cp_context(replace(good, internal_capture=False)))
 
     def test_bound_callback_does_not_copy_weights(self):
         class Draft:

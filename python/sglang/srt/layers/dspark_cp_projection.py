@@ -44,7 +44,9 @@ def can_project_cp_context(f):
         and f.features == f.expected_features == 3 and f.hidden == 5120
         and f.feature_width == f.features * f.hidden and f.bf16
         and not f.return_logprob
-        and f.internal_capture and f.capture_ids_match
+        # Eager/static wrappers may omit the per-batch marker; the model-level
+        # capture plan and exact capture IDs still prove the aux path is active.
+        and f.capture_ids_match
     )
 
 
