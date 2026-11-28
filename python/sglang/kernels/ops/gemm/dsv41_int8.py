@@ -170,6 +170,7 @@ _DEFAULT_SERVICE_CONFIG = {'algorithms': {'wo_a:1:4096:8:8192:1024:0': '9d220000
                 'wo_a:64:4160:8:1024:4325376:0': '79220000000000000000000000000000',
                 'wo_a:96:4160:8:1024:4325376:0': '79220000000000000000000000000000',
                 'wo_a:128:4160:8:1024:4325376:0': '79220000000000000000000000000000',
+                'wo_a:2048:4160:8:1024:4325376:0': '79220000000000000000000000000000',
                 'wo_a:256:4160:8:1024:4325376:0': 'd4220000000000000000000000000000',
                 'markov_full:1:256:1010:128:32768:0': '88220000000000000000000000000000',
                 'markov_full:2:256:1010:128:32768:0': '87220000000000000000000000000000',
@@ -354,6 +355,17 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
   return _project_unpacked(x,w,s,g,n,output_dtype=dt,tile_n=tile_n,group_major=group_major,algo_rank=algo_rank)
  if x.ndim!=3 or x.shape[1]!=g or w.shape!=(g*n,k) or w.dtype!=torch.int8 or s.shape!=(g*n,1) or s.dtype!=torch.float32 or not w.is_contiguous() or not s.is_contiguous() or x.device!=w.device or x.device!=s.device:raise ValueError('Invalid optimized INT8 projection tensors')
  if x.dtype not in (torch.bfloat16,torch.float16,torch.float32) or dt not in (torch.bfloat16,torch.float16,torch.float32):raise ValueError('Floating activations/output required')
+ # Bound the quantized-input and INT32 accumulator scratch for large prefill.
+ # Quantization reduces across K only; partitioning M keeps all arithmetic intact.
+ m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
+ if m_tile>0 and m>m_tile and role=='wo_a':
+  y=torch.empty((m,g,n),device=x.device,dtype=dt)
+  for start in range(0,m,m_tile):
+   end=min(start+m_tile,m)
+   part=_project_packed(x[start:end],w,s,g,n,output_dtype=dt)
+   y[start:end].copy_(part)
+   del part
+  return y
  # Preserve caller-requested output dtype; default follows activation dtype.
  y=torch.empty((m,g,n),device=x.device,dtype=dt)
  if m==0:return y
