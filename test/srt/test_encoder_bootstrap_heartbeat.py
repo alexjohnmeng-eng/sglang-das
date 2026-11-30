@@ -183,7 +183,10 @@ def test_update_targets_adds_and_removes():
         time.sleep(HEARTBEAT * 4)
         assert counts.get("http://prefill-a", 0) == frozen
         assert counts.get("http://prefill-b", 0) > 2
-        # Removing a target unbinds it (retire=False) so a re-add works.
+        # Removing a target unbinds it (retire=False) so a re-add works.  The
+        # DELETE is sent by the target thread after its in-flight POST, so it
+        # is asynchronous with respect to update_targets.
+        assert _wait_until(lambda: len(deletes) == 1)
         assert deletes == [
             (
                 "http://prefill-a",
@@ -194,6 +197,108 @@ def test_update_targets_adds_and_removes():
                 },
             )
         ]
+    finally:
+        heartbeat.stop(timeout=1.0)
+
+
+def test_payload_carries_epoch_when_set():
+    payloads = []
+    lock = threading.Lock()
+
+    def post(url, payload, timeout):
+        with lock:
+            payloads.append(dict(payload))
+        return True
+
+    heartbeat = BootstrapHeartbeat(
+        "http://encoder:8000",
+        ["http://prefill:30000"],
+        instance_id="iid",
+        epoch=1700000000123456789,
+        post_fn=post,
+        heartbeat_s=HEARTBEAT,
+    )
+    heartbeat.start()
+    try:
+        assert _wait_until(lambda: payloads)
+    finally:
+        heartbeat.stop(timeout=1.0)
+    assert payloads[0]["epoch"] == 1700000000123456789
+
+
+def test_unbind_delete_waits_for_inflight_post():
+    post_started = threading.Event()
+    release_post = threading.Event()
+    post_done = threading.Event()
+    seen = []
+
+    def post(url, payload, timeout):
+        post_started.set()
+        release_post.wait(2.0)
+        post_done.set()
+        return True
+
+    def delete(url, payload, timeout):
+        seen.append(post_done.is_set())
+        return True
+
+    heartbeat = BootstrapHeartbeat(
+        "http://encoder:8000",
+        ["http://prefill-a"],
+        post_fn=post,
+        delete_fn=delete,
+        heartbeat_s=HEARTBEAT,
+        request_timeout_s=0.1,
+    )
+    heartbeat.start()
+    try:
+        assert post_started.wait(2.0)
+        # Removal returns without waiting for the blocked POST, but the DELETE
+        # must only be sent once that POST has finished.
+        heartbeat.update_targets([])
+        assert post_done.is_set() is False
+        assert seen == []
+        release_post.set()
+        assert _wait_until(lambda: seen, timeout=3.0)
+        assert seen == [True]
+    finally:
+        release_post.set()
+        heartbeat.stop(timeout=1.0)
+
+
+def test_unbind_retries_until_acknowledged():
+    delete_attempts = []
+    post_calls = []
+    lock = threading.Lock()
+
+    def post(url, payload, timeout):
+        with lock:
+            post_calls.append(1)
+        return True
+
+    def delete(url, payload, timeout):
+        with lock:
+            delete_attempts.append(time.monotonic())
+            return len(delete_attempts) >= 3
+
+    heartbeat = BootstrapHeartbeat(
+        "http://encoder:8000",
+        ["http://prefill-a"],
+        post_fn=post,
+        delete_fn=delete,
+        heartbeat_s=HEARTBEAT,
+        request_timeout_s=0.1,
+        unbind_retry_delays=(0.01, 0.01, 0.01),
+    )
+    heartbeat.start()
+    try:
+        assert _wait_until(lambda: post_calls)
+        heartbeat.update_targets([])
+        assert _wait_until(lambda: len(delete_attempts) >= 3, timeout=5.0)
+        # A successful unbind stops further attempts.
+        count = len(delete_attempts)
+        time.sleep(0.2)
+        assert len(delete_attempts) == count
     finally:
         heartbeat.stop(timeout=1.0)
 
@@ -437,3 +542,33 @@ def test_current_targets_tracks_updates():
         assert heartbeat.current_targets() == ["http://prefill-b"]
     finally:
         heartbeat.stop(timeout=1.0)
+
+
+def test_legacy_register_path_parses_accepted_false(monkeypatch):
+    """heartbeat_s=0 must use the same response contract as the heartbeat."""
+    from sglang.srt.disaggregation.encoder import http_server as hs
+
+    import requests
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    state = {"accepted": False}
+
+    def fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
+        return _Resp({"accepted": state["accepted"], "reason": "url cap"})
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    payload = {"url": "http://enc", "instance_id": "iid", "epoch": 1}
+
+    assert hs._legacy_register_once("http://prefill:30000", payload, "", 1.0) is False
+
+    state["accepted"] = True
+    assert hs._legacy_register_once("http://prefill:30000", payload, "", 1.0) is True

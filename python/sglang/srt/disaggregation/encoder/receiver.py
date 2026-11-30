@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import itertools
 import logging
+import os
 import random
 import socket
 import threading
@@ -265,7 +266,15 @@ def _bind_listen_socket(host: str, port: int) -> socket.socket:
     family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
     sock = socket.socket(family=family, type=socket.SOCK_STREAM)
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "nt":
+            # On Windows SO_REUSEADDR lets a second socket bind the same
+            # addr:port, which would silently defeat the "port conflict must
+            # fail startup" guarantee.  Use SO_EXCLUSIVEADDRUSE instead.
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if family == socket.AF_INET6:
             try:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
@@ -308,12 +317,18 @@ class EncoderRegistry:
         from that exact generation is rejected so a retired encoder cannot
         resurrect itself; any other (or missing/empty) id is a new generation
         and clears the tombstone.
+    epochs:
+        ``url -> highest instance epoch ever accepted``.  Encoders stamp every
+        registration with a monotonic start time; the prefill keeps only the
+        high-water mark, so a replaced generation is rejected forever even
+        after the bounded retired-id set forgets it.  The map is FIFO-bounded
+        (4096 URLs) so IP churn cannot grow it without bound.
     retired:
         ``url -> [instance_id, ...]`` generations that were superseded by a
         newer instance at the same URL (rolling replacement) or by a new
         generation after an unregister.  A late heartbeat/DELETE from one of
-        them must never flip the URL back to the old instance.  Bounded per
-        URL and in total so fleet rollouts cannot grow it forever.
+        them must not flip the URL back to the old instance.  This is a fast
+        id-replay guard; epoch ordering is the permanent guarantee.
     evicted:
         ``url -> eviction timestamp`` for health-check eviction.  Evicted URLs
         are absent from ``urls`` but still probed and may revive.
@@ -338,6 +353,14 @@ class EncoderRegistry:
         self._retired_order: List[Tuple[str, str]] = []
         self._max_retired_per_url = 8
         self._max_retired = 4096
+        self._epochs: Dict[str, int] = {}
+        self._epoch_order: List[str] = []
+        self._max_epochs = 4096
+        # Monotonic registration sequence: a health probe snapshots it and a
+        # result is applied only if no registration/unregistration happened in
+        # between.  This also covers None -> instance-id transitions that an
+        # instance-id snapshot cannot detect.
+        self._reg_seq = 0
         self._evicted: Dict[str, float] = {}
         self._fail_counts: Dict[str, int] = {}
         self._allowed_prefixes = list(allowed_url_prefixes or [])
@@ -347,12 +370,63 @@ class EncoderRegistry:
     # ------------------------------------------------------------------ #
     # Registration                                                       #
     # ------------------------------------------------------------------ #
-    def register(self, url: str, instance_id: Optional[str] = None) -> RegisterResult:
+    def register(
+        self,
+        url: str,
+        instance_id: Optional[str] = None,
+        epoch: Optional[int] = None,
+    ) -> RegisterResult:
         """Register *url* for *instance_id* (``None`` = legacy payload)."""
         with self._lock:
-            return self._register_locked(url, instance_id)
+            return self._register_locked(url, instance_id, epoch)
 
-    def _register_locked(self, url: str, instance_id: Optional[str]) -> RegisterResult:
+    @staticmethod
+    def _normalize_epoch(epoch: Optional[int]) -> Optional[int]:
+        if isinstance(epoch, int) and not isinstance(epoch, bool) and epoch > 0:
+            return epoch
+        return None
+
+    def _check_epoch_locked(
+        self, url: str, instance_id: Optional[str], epoch: Optional[int]
+    ) -> Optional[RegisterResult]:
+        """Reject a registration older than the URL's high-water epoch."""
+        current = self._epochs.get(url)
+        if epoch is None or current is None:
+            return None
+        known = self._instances.get(url)
+        if epoch < current:
+            return RegisterResult(False, "stale instance epoch")
+        if (
+            epoch == current
+            and instance_id
+            and known is not None
+            and instance_id != known
+        ):
+            # Same start instant but a different id: deterministic tie-break.
+            if instance_id < known:
+                return RegisterResult(False, "stale instance epoch")
+        return None
+
+    def _record_epoch_locked(self, url: str, epoch: Optional[int]) -> None:
+        if epoch is None:
+            return
+        if url in self._epoch_order:
+            self._epoch_order.remove(url)
+        self._epoch_order.append(url)
+        self._epochs[url] = epoch
+        while len(self._epoch_order) > self._max_epochs:
+            oldest = self._epoch_order.pop(0)
+            self._epochs.pop(oldest, None)
+
+    def _bump_reg_seq_locked(self) -> None:
+        self._reg_seq += 1
+
+    def _register_locked(
+        self,
+        url: str,
+        instance_id: Optional[str],
+        epoch: Optional[int] = None,
+    ) -> RegisterResult:
         if not url_allowed_by_prefixes(url, self._allowed_prefixes):
             logger.warning(
                 "Rejected encoder registration for %s: not in "
@@ -360,6 +434,18 @@ class EncoderRegistry:
                 url,
             )
             return RegisterResult(False, "url not allowed by prefix allowlist")
+
+        epoch = self._normalize_epoch(epoch)
+        stale = self._check_epoch_locked(url, instance_id, epoch)
+        if stale is not None:
+            logger.warning(
+                "Rejected heartbeat from stale epoch for encoder %s "
+                "(instance %r epoch %r)",
+                url,
+                instance_id,
+                epoch,
+            )
+            return stale
 
         if instance_id and instance_id in self._retired.get(url, ()):
             # This generation was replaced by a newer instance at the same URL
@@ -404,6 +490,8 @@ class EncoderRegistry:
             # instance is retired so its late heartbeats cannot come back.
             self._retire_locked(url, known_instance)
             self._instances[url] = instance_id
+            self._record_epoch_locked(url, epoch)
+            self._bump_reg_seq_locked()
             self._evicted.pop(url, None)
             self._fail_counts.pop(url, None)
             logger.info(
@@ -427,9 +515,9 @@ class EncoderRegistry:
                     instance_id,
                 )
                 return RegisterResult(False, "evicted; waiting for health probe")
-            self._retire_locked(url, known_instance)
-            self._evicted.pop(url, None)
 
+        # Check the cap BEFORE mutating any per-URL state: otherwise a
+        # rejected revival would leave the URL neither routed nor probed.
         if self._max_urls > 0 and len(self._urls) >= self._max_urls:
             logger.warning(
                 "Rejected encoder registration for %s: already at "
@@ -441,12 +529,23 @@ class EncoderRegistry:
                 False, f"max encoder URLs reached ({self._max_urls})"
             )
 
+        if url in self._evicted:
+            self._retire_locked(url, self._instances.get(url))
+            self._evicted.pop(url, None)
+
         # New URL, or an evicted one reviving: clear stale health state.
         self._evicted.pop(url, None)
         self._fail_counts.pop(url, None)
         self._urls.append(url)
         self._instances[url] = instance_id
-        logger.info("Registered encoder URL: %s (instance %r)", url, instance_id)
+        self._record_epoch_locked(url, epoch)
+        self._bump_reg_seq_locked()
+        logger.info(
+            "Registered encoder URL: %s (instance %r, epoch %r)",
+            url,
+            instance_id,
+            epoch,
+        )
         return RegisterResult(True, "")
 
     def unregister(
@@ -454,6 +553,7 @@ class EncoderRegistry:
         url: str,
         instance_id: Optional[str] = None,
         retire: bool = True,
+        epoch: Optional[int] = None,
     ) -> bool:
         """Remove *url*; tombstone its generation when *retire* is true.
 
@@ -474,6 +574,36 @@ class EncoderRegistry:
         """
         with self._lock:
             known_instance = self._instances.get(url)
+            epoch = self._normalize_epoch(epoch)
+            known_epoch = self._epochs.get(url)
+            if (
+                epoch is not None
+                and known_epoch is not None
+                and epoch != known_epoch
+            ):
+                # A DELETE from a different generation than the one currently
+                # registered here (usually a delayed DELETE from a superseded
+                # encoder): never let it remove the successor.
+                logger.warning(
+                    "Ignoring stale unregister for encoder %s (epoch %r; "
+                    "current epoch %r)",
+                    url,
+                    epoch,
+                    known_epoch,
+                )
+                return False
+            if not instance_id and epoch is None and known_instance:
+                # Legacy DELETE (pre-instance_id client).  It cannot identify
+                # the generation it wants to remove, so applying it would let
+                # an old encoder delete its successor.  Modern clients always
+                # send instance_id and/or epoch.
+                logger.warning(
+                    "Ignoring legacy unregister for encoder %s: the URL is "
+                    "registered with instance %s; send instance_id/epoch",
+                    url,
+                    known_instance,
+                )
+                return False
             if (
                 instance_id
                 and known_instance
@@ -497,6 +627,7 @@ class EncoderRegistry:
             )
             removed = url in self._urls or url in self._evicted
             if known:
+                self._bump_reg_seq_locked()
                 instance = self._instances.pop(url, None)
                 if retire:
                     self._tombstones[url] = instance or ""
@@ -597,12 +728,14 @@ class EncoderRegistry:
     # ------------------------------------------------------------------ #
     def prepare_health_round(
         self, now: float, evicted_ttl: float
-    ) -> Tuple[List[str], List[Tuple[str, Optional[str]]]]:
-        """Expire stale evictions; return ``(expired, [(url, instance), ...])``.
+    ) -> Tuple[List[str], List[Tuple[str, int]]]:
+        """Expire stale evictions; return ``(expired, [(url, reg_seq), ...])``.
 
-        The instance id is snapshotted under the lock: probe results are
-        applied only if the URL still carries that generation, so a slow probe
-        of a replaced encoder can neither evict nor revive its successor.
+        The registration sequence is snapshotted under the lock: a probe
+        result is applied only if no registration/unregistration happened
+        while it was in flight, so a cold probe of a replaced encoder can
+        neither evict nor revive its successor.  This also covers a legacy
+        registration (no id) being replaced by a new instance mid-probe.
         """
         with self._lock:
             expired: List[str] = []
@@ -615,13 +748,23 @@ class EncoderRegistry:
                 for url in expired:
                     self._evicted.pop(url, None)
                     self._fail_counts.pop(url, None)
+                    # Drop the whole generation: a later same-generation
+                    # heartbeat re-registers as a fresh discovery, and the
+                    # per-URL maps stay bounded under fleet churn.
+                    self._instances.pop(url, None)
+                    self._epochs.pop(url, None)
+                    if url in self._epoch_order:
+                        self._epoch_order.remove(url)
+                if expired:
+                    self._bump_reg_seq_locked()
             seen: Set[str] = set()
-            candidates: List[Tuple[str, Optional[str]]] = []
+            seq = self._reg_seq
+            candidates: List[Tuple[str, int]] = []
             for url in itertools.chain(self._urls, self._evicted):
                 if url in seen:
                     continue
                 seen.add(url)
-                candidates.append((url, self._instances.get(url)))
+                candidates.append((url, seq))
             return expired, candidates
 
     def apply_health_results(
@@ -632,9 +775,9 @@ class EncoderRegistry:
     ) -> Tuple[List[str], List[str]]:
         """Fold probe results back in; return ``(evicted, revived)``.
 
-        Each result is ``((url, instance_id), ok)``.  A bare ``url`` string is
-        accepted for legacy callers and applies by URL.  Results whose
-        snapshotted generation no longer matches the registry are dropped.
+        Each result is ``((url, reg_seq), ok)``.  A bare ``url`` string is
+        accepted for legacy callers and applies by URL.  Results from a round
+        during which any registration changed are dropped.
         """
         evicted: List[str] = []
         revived: List[str] = []
@@ -642,18 +785,14 @@ class EncoderRegistry:
             for item, ok in results:
                 if isinstance(item, str):
                     url: str = item
-                    instance: Optional[str] = None
+                    snapshot: Optional[int] = None
                 else:
-                    url, instance = item
-                if (
-                    instance is not None
-                    and self._instances.get(url) != instance
-                ):
+                    url, snapshot = item
+                if snapshot is not None and snapshot != self._reg_seq:
                     logger.debug(
                         "Dropping stale health result for encoder %s "
-                        "(generation %r replaced)",
+                        "(registration changed during the probe)",
                         url,
-                        instance,
                     )
                     continue
                 if ok is True:
@@ -826,7 +965,10 @@ class EncoderBootstrapServer:
             instance_id = data.get("instance_id")
             if not isinstance(instance_id, str):
                 instance_id = None
-            result = self._registry.register(url, instance_id)
+            epoch = data.get("epoch")
+            if not isinstance(epoch, int) or isinstance(epoch, bool):
+                epoch = None
+            result = self._registry.register(url, instance_id, epoch)
             # 200 on purpose even when rejected: encoders retry on non-2xx,
             # and a policy rejection is not a transient failure.  The reason
             # is always reported so operators can see why an encoder was
@@ -850,7 +992,12 @@ class EncoderBootstrapServer:
             retire = data.get("retire", True)
             if not isinstance(retire, bool):
                 retire = True
-            removed = self.unregister(url, instance_id, retire=retire)
+            epoch = data.get("epoch")
+            if not isinstance(epoch, int) or isinstance(epoch, bool):
+                epoch = None
+            removed = self.unregister(
+                url, instance_id, retire=retire, epoch=epoch
+            )
             return ORJSONResponse({"accepted": True, "removed": removed})
 
         @self.app.get("/list_encoder_urls")
@@ -867,18 +1014,26 @@ class EncoderBootstrapServer:
     # ------------------------------------------------------------------ #
     # In-process API (thread-safe; safe to call from any thread)         #
     # ------------------------------------------------------------------ #
-    def register(self, url: str, instance_id: Optional[str] = None) -> bool:
+    def register(
+        self,
+        url: str,
+        instance_id: Optional[str] = None,
+        epoch: Optional[int] = None,
+    ) -> bool:
         """Register *url*; True only when a new URL/generation was accepted."""
-        return self._registry.register(url, instance_id).accepted
+        return self._registry.register(url, instance_id, epoch).accepted
 
     def unregister(
         self,
         url: str,
         instance_id: Optional[str] = None,
         retire: bool = True,
+        epoch: Optional[int] = None,
     ) -> bool:
         """Remove *url* (generation-aware; see :meth:`EncoderRegistry.unregister`)."""
-        return self._registry.unregister(url, instance_id, retire=retire)
+        return self._registry.unregister(
+            url, instance_id, retire=retire, epoch=epoch
+        )
 
     def list_urls(self) -> List[str]:
         """Return a snapshot of all registered encoder URLs."""
@@ -1959,7 +2114,15 @@ class WaitingZmqRequest(WaitingMMRequestBase):
                 async with session.post(
                     url, json=payload, allow_redirects=False
                 ) as response:
-                    response.raise_for_status()
+                    # Redirects are not followed, and raise_for_status()
+                    # accepts 3xx: require the real success status explicitly
+                    # so a proxied redirect fails fast instead of stalling the
+                    # request waiting for encoder data that never arrives.
+                    if response.status != 200:
+                        raise RuntimeError(
+                            f"encoder /scheduler_receive_url returned "
+                            f"HTTP {response.status}"
+                        )
                     return await response.text()
             except Exception as e:
                 logger.error(f"Failed to send request to {url}: {e}")

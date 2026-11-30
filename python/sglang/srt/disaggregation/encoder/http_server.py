@@ -25,7 +25,10 @@ from fastapi.responses import ORJSONResponse, Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.disaggregation.encoder.bootstrap_heartbeat import BootstrapHeartbeat
+from sglang.srt.disaggregation.encoder.bootstrap_heartbeat import (
+    BootstrapHeartbeat,
+    _default_post,
+)
 from sglang.srt.disaggregation.encoder.bootstrap_targets import BootstrapTargets
 from sglang.srt.disaggregation.encoder.runtime import (
     DPDispatcher,
@@ -87,10 +90,35 @@ dp_dispatcher: Optional["DPDispatcher"] = None
 # Bootstrap registration state. instance_id is generated once per process so a
 # heartbeat re-registration is distinguishable from a different replica.
 _ENCODER_INSTANCE_ID = uuid.uuid4().hex
+# Monotonic start stamp: a prefill can order two generations at the same URL
+# forever (same URL == same host, so CLOCK_MONOTONIC is comparable across the
+# old and the new process) instead of relying on a bounded retired-id set.
+_ENCODER_INSTANCE_EPOCH = time.monotonic_ns()
 _registration_heartbeat: Optional[BootstrapHeartbeat] = None
 _registration_targets: Optional[BootstrapTargets] = None
 _registration_started = False
 _registration_shutdown_registered = False
+
+
+def _legacy_register_once(
+    bootstrap_url: str, payload: dict, token: str, timeout: float
+) -> bool:
+    """One-shot registration attempt for ``SGLANG_ENCODER_REGISTER_HEARTBEAT_S=0``.
+
+    Uses the same response contract as the heartbeat: prefill answers HTTP 200
+    with ``accepted=false`` for policy rejections (allowlist, URL cap, retired
+    generation, health-evicted), and those must be failures here too.  With the
+    old status-code-only check the encoder logged "registered" and stopped
+    retrying while the prefill never routed it.
+    """
+    ok = _default_post(bootstrap_url, payload, timeout, token=token)
+    if ok:
+        logger.info(
+            "Registered encoder URL '%s' with bootstrap at %s",
+            payload.get("url"),
+            bootstrap_url,
+        )
+    return ok
 
 
 def is_health_check_request(rid: Optional[str]) -> bool:
@@ -156,6 +184,7 @@ def _register_encoder_url_with_bootstrap():
             encoder_url,
             initial_urls,
             instance_id=_ENCODER_INSTANCE_ID,
+            epoch=_ENCODER_INSTANCE_EPOCH,
             token=token,
             heartbeat_s=heartbeat_s,
             max_backoff_s=envs.SGLANG_ENCODER_REGISTER_MAX_BACKOFF_S.get(),
@@ -170,33 +199,19 @@ def _register_encoder_url_with_bootstrap():
     if not initial_urls:
         return
 
-    payload = {"url": encoder_url, "instance_id": _ENCODER_INSTANCE_ID}
-    headers = {"Authorization": f"Bearer {token}"} if token else None
+    payload = {
+        "url": encoder_url,
+        "instance_id": _ENCODER_INSTANCE_ID,
+        "epoch": _ENCODER_INSTANCE_EPOCH,
+    }
     max_retries = 30
     retry_interval = 5.0
     request_timeout = 5.0
 
     def _try_register_once(bootstrap_url: str) -> bool:
-        try:
-            resp = http_requests.post(
-                f"{bootstrap_url}/register_encoder_url",
-                json=payload,
-                headers=headers,
-                timeout=request_timeout,
-                allow_redirects=False,
-            )
-            if resp.status_code == 200:
-                logger.info(
-                    f"Registered encoder URL '{encoder_url}' with bootstrap "
-                    f"at {bootstrap_url}"
-                )
-                return True
-            logger.warning(
-                f"Bootstrap {bootstrap_url} returned {resp.status_code}: {resp.text}"
-            )
-        except Exception as e:
-            logger.debug(f"Register attempt to {bootstrap_url} failed: {e}")
-        return False
+        return _legacy_register_once(
+            bootstrap_url, payload, token, request_timeout
+        )
 
     def _worker():
         pending = list(initial_urls)
@@ -237,6 +252,7 @@ def _unregister_encoder_url_from_bootstrap(
     payload = {
         "url": encoder_url,
         "instance_id": _ENCODER_INSTANCE_ID,
+        "epoch": _ENCODER_INSTANCE_EPOCH,
         "retire": retire,
     }
     token = envs.SGLANG_ENCODER_BOOTSTRAP_TOKEN.get()

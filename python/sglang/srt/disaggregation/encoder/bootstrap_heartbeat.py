@@ -132,14 +132,21 @@ def _default_delete(
 class _Target:
     """One bootstrap target: a loop thread plus its private stop event."""
 
-    __slots__ = ("url", "thread", "stop_event")
+    __slots__ = ("url", "thread", "stop_event", "drain_event")
 
     def __init__(
-        self, url: str, thread: threading.Thread, stop_event: threading.Event
+        self,
+        url: str,
+        thread: Optional[threading.Thread],
+        stop_event: threading.Event,
     ) -> None:
         self.url = url
         self.thread = thread
         self.stop_event = stop_event
+        # Set only for targets removed by update_targets: the loop thread then
+        # sends the retire=false DELETE itself after the in-flight POST, so a
+        # late POST can never re-register the URL behind our back.
+        self.drain_event = threading.Event()
 
 
 class BootstrapHeartbeat:
@@ -149,9 +156,10 @@ class BootstrapHeartbeat:
     its own goal, never the others.  Failures back off exponentially (capped)
     and are logged on state transitions, so a long outage does not spam logs.
 
-    Every payload carries the stable per-process ``instance_id`` so a prefill
-    can tell a re-registration apart from a different encoder replica.  When
-    ``token`` is set, the default transport sends it as
+    Every payload carries the stable per-process ``instance_id`` and
+    ``epoch`` (a monotonic per-process start stamp) so a prefill can order
+    generations at the same URL even after its bounded history forgets an old
+    id.  When ``token`` is set, the default transport sends it as
     ``Authorization: Bearer <token>``.
     """
 
@@ -161,23 +169,33 @@ class BootstrapHeartbeat:
         bootstrap_urls: Iterable[str],
         *,
         instance_id: str = "",
+        epoch: int = 0,
         token: str = "",
         post_fn: Optional[PostFn] = None,
         delete_fn: Optional[DeleteFn] = None,
         heartbeat_s: float = 15.0,
         max_backoff_s: float = 60.0,
         request_timeout_s: float = 5.0,
+        unbind_retry_delays: Optional[Iterable[float]] = None,
     ):
         self.encoder_url = encoder_url
         self.bootstrap_urls = _dedupe_urls(bootstrap_urls)
         self.instance_id = instance_id
+        self.epoch = int(epoch or 0)
         self.token = token
         self.post_fn = post_fn or self._make_default_post(token)
         self.delete_fn = delete_fn or self._make_default_delete(token)
         self.heartbeat_s = max(float(heartbeat_s), 0.0)
         self.max_backoff_s = max(float(max_backoff_s), self.heartbeat_s, 1e-3)
         self.request_timeout_s = request_timeout_s
+        self._unbind_retry_delays = (
+            tuple(unbind_retry_delays)
+            if unbind_retry_delays is not None
+            else self._UNBIND_RETRY_DELAYS
+        )
         self._payload = {"url": self.encoder_url, "instance_id": self.instance_id}
+        if self.epoch > 0:
+            self._payload["epoch"] = self.epoch
         # retire=False: removing a target is an unbinding, not a retirement,
         # so re-adding the same prefill later accepts this generation again.
         self._unregister_payload = {
@@ -185,6 +203,8 @@ class BootstrapHeartbeat:
             "instance_id": self.instance_id,
             "retire": False,
         }
+        if self.epoch > 0:
+            self._unregister_payload["epoch"] = self.epoch
         self._enabled = self.heartbeat_s > 0
         self._stop = threading.Event()
         self._lock = threading.RLock()
@@ -226,11 +246,12 @@ class BootstrapHeartbeat:
     def update_targets(self, urls: Iterable[str]) -> None:
         """Add / remove targets without disturbing the surviving ones.
 
-        New URLs get their own thread; removed URLs have their stop event set,
-        the thread joined (bounded by ``request_timeout_s``), and then a
-        best-effort ``retire=False`` DELETE is sent so the prefill stops
-        routing the encoder to them.  Calling before :meth:`start` or after
-        :meth:`stop` is a no-op.
+        New URLs get their own thread.  A removed target is marked for drain
+        and its loop thread stops after the current heartbeat completes, then
+        sends a ``retire=False`` DELETE with bounded retries before exiting:
+        the DELETE therefore cannot race an in-flight POST, and the caller
+        (the targets-file watcher) is not blocked on the network.  Calling
+        before :meth:`start` or after :meth:`stop` is a no-op.
         """
         new_urls = _dedupe_urls(urls)
         removed: List[_Target] = []
@@ -246,27 +267,65 @@ class BootstrapHeartbeat:
                     self._add_target_locked(url)
             self.bootstrap_urls = list(new_urls)
 
-        # Stop the heartbeat before the DELETE: a POST still in flight could
-        # otherwise re-register the URL right after we unbind it.
         for target in removed:
+            target.drain_event.set()
             target.stop_event.set()
+        # Bounded join only: the thread may still be draining its unbind, so
+        # removals never block the watcher for N x request_timeout.
         for target in removed:
-            target.thread.join(self.request_timeout_s)
-        for target in removed:
-            self._send_unregister(target.url)
+            target.thread.join(min(self.request_timeout_s, 1.0))
 
-    def _send_unregister(self, bootstrap_url: str) -> None:
+    _UNBIND_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+
+    def _send_unregister(self, bootstrap_url: str) -> bool:
         """Best-effort ``retire=False`` DELETE for a removed target."""
         if self.delete_fn is None:
-            return
+            return True
         try:
-            self.delete_fn(
-                bootstrap_url, self._unregister_payload, self.request_timeout_s
+            return bool(
+                self.delete_fn(
+                    bootstrap_url, self._unregister_payload, self.request_timeout_s
+                )
             )
         except Exception:  # noqa: BLE001 - removal must never raise
             logger.debug(
                 "Unregister from %s failed", bootstrap_url, exc_info=True
             )
+            return False
+
+    def _drain_unbind(self, bootstrap_url: str) -> None:
+        """Retry the unbind DELETE until acknowledged (bounded).
+
+        A single best-effort DELETE loses the drain entirely when the prefill
+        is briefly unreachable; here the removed target's own thread retries
+        with backoff, then gives up with a warning.
+        """
+        for delay in (0.0, *self._unbind_retry_delays):
+            if self._stopped:
+                return
+            with self._lock:
+                if bootstrap_url in self._targets:
+                    # Re-added while the old thread was draining: the new
+                    # heartbeat owns the URL now, so the pending unbind must
+                    # not remove it.
+                    return
+            if delay:
+                if self._stop.wait(delay):
+                    return
+            if self._send_unregister(bootstrap_url):
+                logger.info(
+                    "Unbound encoder URL '%s' from bootstrap %s",
+                    self.encoder_url,
+                    bootstrap_url,
+                )
+                return
+        logger.warning(
+            "Giving up unbinding encoder URL '%s' from bootstrap %s; the "
+            "prefill may still route this encoder until it is restarted or "
+            "the URL is removed manually",
+            self.encoder_url,
+            bootstrap_url,
+        )
 
     def current_targets(self) -> List[str]:
         """Snapshot of the bootstrap URLs this heartbeat is posting to."""
@@ -292,20 +351,25 @@ class BootstrapHeartbeat:
         if bootstrap_url in self._targets:
             return None
         stop_event = threading.Event()
+        target = _Target(bootstrap_url, None, stop_event)
         thread = threading.Thread(
             target=self._loop,
-            args=(bootstrap_url, self._payload, stop_event),
+            args=(bootstrap_url, self._payload, stop_event, target.drain_event),
             daemon=True,
             name=f"encoder-register-heartbeat-{bootstrap_url}",
         )
-        target = _Target(bootstrap_url, thread, stop_event)
+        target.thread = thread
         self._targets[bootstrap_url] = target
         self._threads.append(thread)
         thread.start()
         return target
 
     def _loop(
-        self, bootstrap_url: str, payload: dict, stop_event: threading.Event
+        self,
+        bootstrap_url: str,
+        payload: dict,
+        stop_event: threading.Event,
+        drain_event: threading.Event,
     ) -> None:
         encoder_url = payload.get("url", self.encoder_url)
         registered: Optional[bool] = None
@@ -345,3 +409,8 @@ class BootstrapHeartbeat:
                     self.heartbeat_s * (2 ** min(failures, 6)), self.max_backoff_s
                 )
             stop_event.wait(delay)
+
+        if drain_event.is_set():
+            # This target was removed by update_targets: the in-flight POST
+            # (if any) has finished, so the unbind now cannot be undone by it.
+            self._drain_unbind(bootstrap_url)

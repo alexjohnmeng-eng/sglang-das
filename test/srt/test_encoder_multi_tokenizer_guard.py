@@ -52,7 +52,8 @@ class TestEncoderMultiTokenizerGuard(CustomTestCase):
                 )
             )
         message = "\n".join(logs.output)
-        self.assertIn("dynamic encoder registration is disabled", message)
+        self.assertIn("effective encoder routing = static", message)
+        self.assertIn("dynamic registration", message)
         self.assertIn("--tokenizer-worker-num 1", message)
 
     def test_allows_language_only_with_single_worker(self):

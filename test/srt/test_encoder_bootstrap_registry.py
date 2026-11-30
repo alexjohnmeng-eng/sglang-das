@@ -36,7 +36,7 @@ URL = "http://10.0.0.1:8000"
 def test_tombstone_rejects_same_generation_heartbeat():
     registry = EncoderRegistry()
     assert registry.register(URL, "abc").accepted is True
-    assert registry.unregister(URL) is True
+    assert registry.unregister(URL, "abc") is True
 
     result = registry.register(URL, "abc")
     assert result.accepted is False
@@ -47,7 +47,7 @@ def test_tombstone_rejects_same_generation_heartbeat():
 def test_tombstone_accepts_new_generation():
     registry = EncoderRegistry()
     registry.register(URL, "abc")
-    registry.unregister(URL)
+    registry.unregister(URL, "abc")
 
     result = registry.register(URL, "def")
     assert result.accepted is True
@@ -60,7 +60,7 @@ def test_tombstone_accepts_new_generation():
 def test_tombstone_none_or_empty_is_new_generation():
     registry = EncoderRegistry()
     registry.register(URL, "abc")
-    registry.unregister(URL)
+    registry.unregister(URL, "abc")
 
     # Legacy / empty instance id means "no generation" and may re-register.
     assert registry.register(URL, None).accepted is True
@@ -128,7 +128,7 @@ def test_replaced_generation_cannot_re_register():
 def test_generation_superseded_tombstone_stays_retired():
     registry = EncoderRegistry()
     registry.register(URL, "old")
-    registry.unregister(URL)  # tombstone "old"
+    registry.unregister(URL, "old")  # tombstone "old"
     assert registry.register(URL, "new").accepted is True  # clears tombstone
 
     # A later heartbeat from the tombstoned generation is still stale.
@@ -369,10 +369,6 @@ def test_is_authorized():
     assert is_authorized("", "secret") is False
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
-
-
 # --------------------------------------------------------------------------- #
 # Health probe snapshots / revival cap                                       #
 # --------------------------------------------------------------------------- #
@@ -380,7 +376,15 @@ def test_prepare_health_round_snapshots_generations():
     registry = EncoderRegistry()
     registry.register(URL, "abc")
     _, candidates = registry.prepare_health_round(0.0, 0.0)
-    assert candidates == [(URL, "abc")]
+    assert candidates == [(URL, registry._reg_seq)]
+    assert registry._reg_seq >= 1
+
+    # Any accepted registration invalidates in-flight probes.
+    before = registry._reg_seq
+    registry.register(URL, "def")
+    _, candidates = registry.prepare_health_round(0.0, 0.0)
+    assert candidates == [(URL, registry._reg_seq)]
+    assert registry._reg_seq > before
 
 
 def test_health_result_for_replaced_generation_is_dropped():
@@ -411,7 +415,7 @@ def test_revival_respects_max_urls():
     assert registry.list_urls() == ["http://10.0.0.2:8000"]
 
     evicted, revived = registry.apply_health_results(
-        [((URL, "a"), True)], now=1.0, fail_threshold=1
+        [(URL, True)], now=1.0, fail_threshold=1
     )
     assert revived == []
     assert registry.is_evicted(URL) is True
@@ -450,7 +454,7 @@ def test_tombstones_are_bounded():
     for index in range(1200):
         url = f"http://10.9.0.{index}:8000"
         registry.register(url, "g")
-        registry.unregister(url)
+        registry.unregister(url, "g")
     assert len(registry._tombstones) <= registry._max_tombstones
     assert len(registry._tombstone_order) <= registry._max_tombstones
 
@@ -484,3 +488,138 @@ def test_wait_bound_returns_after_startup():
         assert server.bind_error is None
     finally:
         server.close()
+
+
+# --------------------------------------------------------------------------- #
+# Epoch ordering (permanent anti-replay, bounded state)                      #
+# --------------------------------------------------------------------------- #
+def test_stale_epoch_rejected_even_after_retired_set_forgets():
+    registry = EncoderRegistry()
+    # 20 rolling replacements at one URL: the 8-entry retired set forgets g0,
+    # the epoch high-water mark must still reject it.
+    for index in range(20):
+        assert registry.register(URL, f"g{index}", epoch=1000 + index).accepted
+    assert registry.instance_id(URL) == "g19"
+
+    result = registry.register(URL, "g0", epoch=1000)
+    assert result.accepted is False
+    assert "epoch" in result.reason
+    assert registry.instance_id(URL) == "g19"
+
+
+def test_newer_epoch_replaces_stale_id_even_if_unknown():
+    registry = EncoderRegistry()
+    registry.register(URL, "current", epoch=500)
+    # A different, older process (id never seen) cannot take the URL over.
+    result = registry.register(URL, "older-process", epoch=400)
+    assert result.accepted is False
+    assert "epoch" in result.reason
+    assert registry.instance_id(URL) == "current"
+
+    # A newer process always can.
+    assert registry.register(URL, "newer-process", epoch=600).accepted
+    assert registry.instance_id(URL) == "newer-process"
+
+
+def test_equal_epoch_uses_deterministic_id_tiebreak():
+    registry = EncoderRegistry()
+    registry.register(URL, "b", epoch=700)
+    # Same start stamp, lexicographically smaller id: stale.
+    result = registry.register(URL, "a", epoch=700)
+    assert result.accepted is False
+    assert registry.instance_id(URL) == "b"
+    # Same id is an idempotent repeat.
+    assert registry.register(URL, "b", epoch=700).accepted is True
+
+
+def test_epoch_high_water_survives_unregister():
+    registry = EncoderRegistry()
+    registry.register(URL, "old", epoch=100)
+    registry.unregister(URL, "old", epoch=100)
+    assert registry.register(URL, "new", epoch=200).accepted is True
+
+    # An intermediate generation that was never registered here is still
+    # older than the high-water mark and must not be accepted.
+    result = registry.register(URL, "mid", epoch=150)
+    assert result.accepted is False
+    assert "epoch" in result.reason
+    assert registry.instance_id(URL) == "new"
+
+
+def test_stale_delete_with_old_epoch_is_ignored():
+    registry = EncoderRegistry()
+    registry.register(URL, "old", epoch=100)
+    registry.register(URL, "new", epoch=200)
+
+    assert registry.unregister(URL, "old", epoch=100) is False
+    # A DELETE from an epoch that never owned this URL is ignored too.
+    assert registry.unregister(URL, None, epoch=300) is False
+    assert registry.list_urls() == [URL]
+    assert registry.instance_id(URL) == "new"
+
+    assert registry.unregister(URL, "new", epoch=200) is True
+
+
+def test_probe_result_dropped_on_none_to_instance_transition():
+    registry = EncoderRegistry()
+    registry.register(URL)  # legacy registration: no instance id / epoch
+    _, candidates = registry.prepare_health_round(0.0, 0.0)
+
+    # A real instance registers while the legacy probe is in flight.
+    registry.register(URL, "new", epoch=10)
+    evicted, revived = registry.apply_health_results(
+        list(zip(candidates, [False])), now=1.0, fail_threshold=1
+    )
+    assert evicted == []
+    assert registry.list_urls() == [URL]
+    assert registry.instance_id(URL) == "new"
+
+
+def test_ttl_expiry_forgets_generation_maps():
+    registry = EncoderRegistry()
+    registry.register(URL, "abc", epoch=5)
+    registry.apply_health_results([(URL, False)], now=0.0, fail_threshold=1)
+    assert registry.is_evicted(URL)
+
+    expired, _ = registry.prepare_health_round(now=1000.0, evicted_ttl=10.0)
+    assert expired == [URL]
+    assert URL not in registry._instances
+    assert URL not in registry._epochs
+
+    # The same generation may re-register as a fresh discovery.
+    assert registry.register(URL, "abc", epoch=5).accepted is True
+    assert registry.list_urls() == [URL]
+
+
+def test_max_urls_rejection_does_not_detach_evicted_url():
+    registry = EncoderRegistry(max_urls=1)
+    registry.register(URL, "a", epoch=1)
+    registry.apply_health_results([(URL, False)], now=0.0, fail_threshold=1)
+    assert registry.is_evicted(URL)
+
+    other = "http://10.0.0.2:8000"
+    assert registry.register(other, "b", epoch=2).accepted is True
+
+    # Revival is rejected by the cap, but the URL must stay evicted (probed),
+    # not vanish from every structure.
+    result = registry.register(URL, "a2", epoch=3)
+    assert result.accepted is False
+    assert "max" in result.reason
+    assert registry.is_evicted(URL) is True
+    assert registry.instance_id(URL) == "a"
+    assert registry.list_urls() == [other]
+
+
+
+def test_legacy_delete_cannot_remove_instance_registration():
+    registry = EncoderRegistry()
+    registry.register(URL, "abc", epoch=10)
+    # No instance_id/epoch: an old client must not be able to delete the
+    # generation it cannot identify.
+    assert registry.unregister(URL) is False
+    assert registry.list_urls() == [URL]
+    assert registry.instance_id(URL) == "abc"
+    assert registry.unregister(URL, "abc", epoch=10) is True
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

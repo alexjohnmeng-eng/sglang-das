@@ -333,10 +333,13 @@ def _reject_multi_tokenizer_language_only(cfg: Any) -> None:
             # TokenizerManager.init_disaggregation), so the static list is the
             # only routing source -- consistently in all workers.
             logger.warning(
-                "language-only prefill with %d tokenizer workers: dynamic "
-                "encoder registration is disabled; only static --encoder-urls "
-                "are used. Use --tokenizer-worker-num 1 for dynamic discovery.",
+                "language-only prefill with %d tokenizer workers: effective "
+                "encoder routing = static (%d url(s)); dynamic registration "
+                "(encoder heartbeats to --encoder-bootstrap-port) is disabled "
+                "in this mode. Use --tokenizer-worker-num 1 for dynamic "
+                "discovery.",
                 cfg.tokenizer_worker_num,
+                len(cfg.encoder_urls),
             )
             return
         raise ValueError(

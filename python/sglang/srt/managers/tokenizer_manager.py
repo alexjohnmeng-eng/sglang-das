@@ -815,11 +815,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # dynamic registrations would be invisible to the others.
                 # Skip it everywhere; static --encoder-urls still route.
                 logger.warning(
-                    "language-only prefill with %d tokenizer workers: dynamic "
-                    "encoder registration is disabled (only static "
-                    "--encoder-urls are used). Use --tokenizer-worker-num 1 "
-                    "for dynamic discovery.",
+                    "language-only prefill with %d tokenizer workers: "
+                    "effective encoder routing = static (%d url(s), dynamic "
+                    "registration disabled); encoder --encoder-register-urls "
+                    "and SGLANG_ENCODER_REGISTER_TARGETS_FILE have no effect "
+                    "in this mode. Use --tokenizer-worker-num 1 for dynamic "
+                    "discovery.",
                     get_serving().tokenizer_worker_num,
+                    len(self.encoder_urls),
                 )
             else:
                 from sglang.srt.disaggregation.encoder.receiver import (
