@@ -216,7 +216,9 @@ async def probe_with_fallback(
     paths = probe_paths(url, primary)
     for index, probe_url in enumerate(paths):
         try:
-            async with session.get(probe_url) as response:
+            # Never follow redirects: the URL allowlist constrains the
+            # configured origin, not wherever a redirect points.
+            async with session.get(probe_url, allow_redirects=False) as response:
                 status = response.status
         except Exception:
             return False
@@ -250,6 +252,45 @@ class RegisterResult:
     reason: str = ""
 
 
+def _bind_listen_socket(host: str, port: int) -> socket.socket:
+    """Bind (but do not listen on) the bootstrap listener synchronously.
+
+    Binding in the constructor turns a port conflict into a startup error
+    instead of a silently dead background thread.  The socket is handed to
+    uvicorn through ``Server.run(sockets=[sock])`` so it does not re-bind;
+    ``host="::"`` therefore really listens on IPv6 instead of silently
+    falling back to loopback during a reachability probe.
+    """
+    bind_host = host or "0.0.0.0"
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family=family, type=socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+        sock.bind((bind_host, port))
+        sock.set_inheritable(True)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+class _ReadyUvicornServer(uvicorn.Server):
+    """``uvicorn.Server`` that signals a threading.Event after startup."""
+
+    def __init__(self, config, ready_event: threading.Event):
+        super().__init__(config)
+        self._ready_event = ready_event
+
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        self._ready_event.set()
+
+
 class EncoderRegistry:
     """Thread-safe encoder URL registry with instance-generation tombstones.
 
@@ -267,6 +308,12 @@ class EncoderRegistry:
         from that exact generation is rejected so a retired encoder cannot
         resurrect itself; any other (or missing/empty) id is a new generation
         and clears the tombstone.
+    retired:
+        ``url -> [instance_id, ...]`` generations that were superseded by a
+        newer instance at the same URL (rolling replacement) or by a new
+        generation after an unregister.  A late heartbeat/DELETE from one of
+        them must never flip the URL back to the old instance.  Bounded per
+        URL and in total so fleet rollouts cannot grow it forever.
     evicted:
         ``url -> eviction timestamp`` for health-check eviction.  Evicted URLs
         are absent from ``urls`` but still probed and may revive.
@@ -287,6 +334,10 @@ class EncoderRegistry:
         # Bound the tombstone bookkeeping: fleet rollouts mint new IPs, and an
         # unbounded dict would grow for the life of the prefill process.
         self._max_tombstones = 1024
+        self._retired: Dict[str, List[str]] = {}
+        self._retired_order: List[Tuple[str, str]] = []
+        self._max_retired_per_url = 8
+        self._max_retired = 4096
         self._evicted: Dict[str, float] = {}
         self._fail_counts: Dict[str, int] = {}
         self._allowed_prefixes = list(allowed_url_prefixes or [])
@@ -310,6 +361,17 @@ class EncoderRegistry:
             )
             return RegisterResult(False, "url not allowed by prefix allowlist")
 
+        if instance_id and instance_id in self._retired.get(url, ()):
+            # This generation was replaced by a newer instance at the same URL
+            # (or superseded the tombstone).  A delayed heartbeat from it must
+            # not flip the registry back to the old encoder.
+            logger.warning(
+                "Rejected heartbeat from retired encoder %s (instance %s)",
+                url,
+                instance_id,
+            )
+            return RegisterResult(False, "retired instance generation")
+
         tombstone = self._tombstones.get(url)
         if tombstone is not None:
             # Only a non-empty id equal to the retired one is a stale
@@ -323,6 +385,9 @@ class EncoderRegistry:
                     instance_id,
                 )
                 return RegisterResult(False, "stale instance generation")
+            # The new generation supersedes the tombstone, but the retired id
+            # stays retired: a later delayed heartbeat from it is still stale.
+            self._retire_locked(url, tombstone)
             self._tombstones.pop(url, None)
             if url in self._tombstone_order:
                 self._tombstone_order.remove(url)
@@ -335,12 +400,17 @@ class EncoderRegistry:
                 # unhealthy encoder.
                 logger.debug("Encoder URL already registered: %s", url)
                 return RegisterResult(True, "already registered")
-            # Same URL, new generation: refresh liveness state.
+            # Same URL, new generation (rolling replacement): the previous
+            # instance is retired so its late heartbeats cannot come back.
+            self._retire_locked(url, known_instance)
             self._instances[url] = instance_id
             self._evicted.pop(url, None)
             self._fail_counts.pop(url, None)
             logger.info(
-                "Registered encoder URL %s (new instance %s)", url, instance_id
+                "Registered encoder URL %s (replaced instance %r with %s)",
+                url,
+                known_instance,
+                instance_id,
             )
             return RegisterResult(True, "")
 
@@ -357,6 +427,7 @@ class EncoderRegistry:
                     instance_id,
                 )
                 return RegisterResult(False, "evicted; waiting for health probe")
+            self._retire_locked(url, known_instance)
             self._evicted.pop(url, None)
 
         if self._max_urls > 0 and len(self._urls) >= self._max_urls:
@@ -378,14 +449,47 @@ class EncoderRegistry:
         logger.info("Registered encoder URL: %s (instance %r)", url, instance_id)
         return RegisterResult(True, "")
 
-    def unregister(self, url: str) -> bool:
-        """Remove *url* and tombstone its current generation.
+    def unregister(
+        self,
+        url: str,
+        instance_id: Optional[str] = None,
+        retire: bool = True,
+    ) -> bool:
+        """Remove *url*; tombstone its generation when *retire* is true.
 
-        The tombstone stops a still-running retired encoder from reviving via
-        heartbeat.  Unknown instance ids are recorded as the empty string,
-        which the contract treats as "no generation" on the next register.
+        ``instance_id`` makes the DELETE generation-aware: a late DELETE from
+        an old instance must not remove the newer instance that replaced it at
+        the same URL.  When the id is omitted (legacy payload) the current
+        instance is removed.
+
+        ``retire=False`` is used when an encoder merely stops advertising a
+        prefill (targets-file removal): the URL is dropped from the routing
+        list but no tombstone is recorded, so the same instance may register
+        again later.
+
+        With ``retire=True`` the current generation is tombstoned so a
+        still-running retired encoder cannot revive via heartbeat.  Unknown
+        instance ids are recorded as the empty string, which the contract
+        treats as "no generation" on the next register.
         """
         with self._lock:
+            known_instance = self._instances.get(url)
+            if (
+                instance_id
+                and known_instance
+                and instance_id != known_instance
+            ):
+                # A stale DELETE from a superseded instance.  Leave the
+                # current registration (and its tombstones) untouched.
+                logger.warning(
+                    "Ignoring stale unregister for encoder %s (instance %s; "
+                    "current instance %s)",
+                    url,
+                    instance_id,
+                    known_instance,
+                )
+                return False
+
             known = (
                 url in self._urls
                 or url in self._evicted
@@ -394,22 +498,67 @@ class EncoderRegistry:
             removed = url in self._urls or url in self._evicted
             if known:
                 instance = self._instances.pop(url, None)
-                self._tombstones[url] = instance or ""
-                if url in self._tombstone_order:
-                    self._tombstone_order.remove(url)
-                self._tombstone_order.append(url)
-                self._prune_tombstones_locked()
+                if retire:
+                    self._tombstones[url] = instance or ""
+                    if url in self._tombstone_order:
+                        self._tombstone_order.remove(url)
+                    self._tombstone_order.append(url)
+                    self._prune_tombstones_locked()
+                else:
+                    # The generation is only "unbound", not retired: allow an
+                    # immediate re-register by the same instance.
+                    self._retire_forget_locked(url, instance)
             if url in self._urls:
                 self._urls.remove(url)
             self._evicted.pop(url, None)
             self._fail_counts.pop(url, None)
             if removed:
                 logger.info(
-                    "Unregistered encoder URL: %s (instance %r)",
+                    "Unregistered encoder URL: %s (instance %r, retire=%s)",
                     url,
-                    self._tombstones.get(url, ""),
+                    instance_id or self._tombstones.get(url, ""),
+                    retire,
                 )
             return removed
+
+    def _retire_locked(self, url: str, instance_id: Optional[str]) -> None:
+        """Remember *instance_id* as superseded at *url* (bounded)."""
+        if not instance_id:
+            return
+        retired = self._retired.setdefault(url, [])
+        if instance_id in retired:
+            return
+        retired.append(instance_id)
+        self._retired_order.append((url, instance_id))
+        while len(retired) > self._max_retired_per_url:
+            oldest = retired.pop(0)
+            try:
+                self._retired_order.remove((url, oldest))
+            except ValueError:
+                pass
+        while len(self._retired_order) > self._max_retired:
+            retired_url, retired_id = self._retired_order.pop(0)
+            ids = self._retired.get(retired_url)
+            if ids and retired_id in ids:
+                ids.remove(retired_id)
+                if not ids:
+                    self._retired.pop(retired_url, None)
+
+    def _retire_forget_locked(
+        self, url: str, instance_id: Optional[str]
+    ) -> None:
+        """Allow *instance_id* to register again after a non-retiring removal."""
+        if not instance_id:
+            return
+        ids = self._retired.get(url)
+        if ids and instance_id in ids:
+            ids.remove(instance_id)
+            if not ids:
+                self._retired.pop(url, None)
+        try:
+            self._retired_order.remove((url, instance_id))
+        except ValueError:
+            pass
 
     def _prune_tombstones_locked(self) -> None:
         """Cap the tombstone bookkeeping (oldest generation evicted first)."""
@@ -448,8 +597,13 @@ class EncoderRegistry:
     # ------------------------------------------------------------------ #
     def prepare_health_round(
         self, now: float, evicted_ttl: float
-    ) -> Tuple[List[str], List[str]]:
-        """Expire stale evictions and return ``(expired, candidates)``."""
+    ) -> Tuple[List[str], List[Tuple[str, Optional[str]]]]:
+        """Expire stale evictions; return ``(expired, [(url, instance), ...])``.
+
+        The instance id is snapshotted under the lock: probe results are
+        applied only if the URL still carries that generation, so a slow probe
+        of a replaced encoder can neither evict nor revive its successor.
+        """
         with self._lock:
             expired: List[str] = []
             if evicted_ttl > 0:
@@ -461,23 +615,63 @@ class EncoderRegistry:
                 for url in expired:
                     self._evicted.pop(url, None)
                     self._fail_counts.pop(url, None)
-            candidates = list(dict.fromkeys(self._urls + list(self._evicted)))
+            seen: Set[str] = set()
+            candidates: List[Tuple[str, Optional[str]]] = []
+            for url in itertools.chain(self._urls, self._evicted):
+                if url in seen:
+                    continue
+                seen.add(url)
+                candidates.append((url, self._instances.get(url)))
             return expired, candidates
 
     def apply_health_results(
         self,
-        results: List[Tuple[str, object]],
+        results: List[Tuple[object, object]],
         now: float,
         fail_threshold: int,
     ) -> Tuple[List[str], List[str]]:
-        """Fold probe results back in; return ``(evicted, revived)``."""
+        """Fold probe results back in; return ``(evicted, revived)``.
+
+        Each result is ``((url, instance_id), ok)``.  A bare ``url`` string is
+        accepted for legacy callers and applies by URL.  Results whose
+        snapshotted generation no longer matches the registry are dropped.
+        """
         evicted: List[str] = []
         revived: List[str] = []
         with self._lock:
-            for url, ok in results:
+            for item, ok in results:
+                if isinstance(item, str):
+                    url: str = item
+                    instance: Optional[str] = None
+                else:
+                    url, instance = item
+                if (
+                    instance is not None
+                    and self._instances.get(url) != instance
+                ):
+                    logger.debug(
+                        "Dropping stale health result for encoder %s "
+                        "(generation %r replaced)",
+                        url,
+                        instance,
+                    )
+                    continue
                 if ok is True:
                     self._fail_counts.pop(url, None)
                     if url in self._evicted:
+                        if (
+                            self._max_urls > 0
+                            and len(self._urls) >= self._max_urls
+                        ):
+                            # Reviving would exceed the cap: stay evicted
+                            # (still probed) until a slot frees up.
+                            logger.warning(
+                                "Encoder %s is healthy again but cannot "
+                                "revive: SGLANG_ENCODER_BOOTSTRAP_MAX_URLS=%d",
+                                url,
+                                self._max_urls,
+                            )
+                            continue
                         self._evicted.pop(url, None)
                         if url not in self._urls:
                             self._urls.append(url)
@@ -513,8 +707,13 @@ class EncoderBootstrapServer:
 
     Registration carries an optional ``instance_id`` so a heartbeat from a
     retired encoder generation is rejected (see :class:`EncoderRegistry`).
-    Register/unregister/list require ``Authorization: Bearer <token>`` when
-    ``SGLANG_ENCODER_BOOTSTRAP_TOKEN`` is set; ``/health`` never does.
+    ``DELETE /unregister_encoder_url`` is generation-aware (a stale id is
+    ignored) and accepts ``retire=false`` to unbind a URL without tombstoning
+    its generation.  Register/unregister/list require
+    ``Authorization: Bearer <token>`` when ``SGLANG_ENCODER_BOOTSTRAP_TOKEN``
+    is set; ``/health`` never does.  The listening socket is bound in the
+    constructor, so a port conflict fails startup; ``wait_bound`` only waits
+    for uvicorn's startup to complete.
 
     Health-check tuning is controlled by env vars
     ``SGLANG_ENCODER_BOOTSTRAP_HEALTH_CHECK_INTERVAL`` (seconds; 0 disables),
@@ -582,6 +781,11 @@ class EncoderBootstrapServer:
         # probing evicted URLs so they re-register automatically once healthy.
         self._health_fail_threshold = 3
 
+        # Bind synchronously: a taken port must fail startup, not leave a dead
+        # background thread behind.  uvicorn then serves on this socket.
+        self._sock = _bind_listen_socket(self.host, self.port)
+        self._ready = threading.Event()
+
         @asynccontextmanager
         async def lifespan(fast_api_app: FastAPI):
             task: Optional[asyncio.Task] = None
@@ -640,8 +844,14 @@ class EncoderBootstrapServer:
                 return ORJSONResponse(
                     {"error": "Missing or empty 'url' field"}, status_code=400
                 )
-            self.unregister(url)
-            return ORJSONResponse({"accepted": True})
+            instance_id = data.get("instance_id")
+            if not isinstance(instance_id, str):
+                instance_id = None
+            retire = data.get("retire", True)
+            if not isinstance(retire, bool):
+                retire = True
+            removed = self.unregister(url, instance_id, retire=retire)
+            return ORJSONResponse({"accepted": True, "removed": removed})
 
         @self.app.get("/list_encoder_urls")
         async def _list(request: Request):
@@ -661,9 +871,14 @@ class EncoderBootstrapServer:
         """Register *url*; True only when a new URL/generation was accepted."""
         return self._registry.register(url, instance_id).accepted
 
-    def unregister(self, url: str) -> bool:
-        """Remove *url* and tombstone its current generation."""
-        return self._registry.unregister(url)
+    def unregister(
+        self,
+        url: str,
+        instance_id: Optional[str] = None,
+        retire: bool = True,
+    ) -> bool:
+        """Remove *url* (generation-aware; see :meth:`EncoderRegistry.unregister`)."""
+        return self._registry.unregister(url, instance_id, retire=retire)
 
     def list_urls(self) -> List[str]:
         """Return a snapshot of all registered encoder URLs."""
@@ -698,8 +913,11 @@ class EncoderBootstrapServer:
         probe failures -- a busy encoder may miss a single short-timeout probe
         under load. Evicted URLs keep being probed and re-register
         automatically once they respond again. After ``_evicted_ttl`` seconds
-        without a successful probe (when > 0), they are permanently dropped
-        so a dead encoder does not get probed forever.
+        without a successful probe (when > 0), they are dropped from the
+        registry entirely so a dead encoder does not get probed forever.
+        TTL expiry is *not* a retirement: a later heartbeat from the same
+        generation re-registers the URL (re-discovery), and a probe no longer
+        applies to it.
         """
 
         timeout = ClientTimeout(total=self._health_check_timeout)
@@ -720,7 +938,10 @@ class EncoderBootstrapServer:
                     continue
                 async with ClientSession(timeout=timeout) as session:
                     results = await asyncio.gather(
-                        *(self._probe(session, url) for url in candidates),
+                        *(
+                            self._probe(session, url)
+                            for url, _ in candidates
+                        ),
                         return_exceptions=True,
                     )
                 evicted, revived = self._registry.apply_health_results(
@@ -756,63 +977,52 @@ class EncoderBootstrapServer:
             access_log=False,
             loop="auto",
         )
-        self._server = uvicorn.Server(config)
+        self._server = _ReadyUvicornServer(config, self._ready)
         logger.info(
             f"EncoderBootstrapServer starting on {self.host}:{self.port} "
             f"(health_check every {self._health_check_interval}s, "
             f"timeout {self._health_check_timeout}s)"
         )
         try:
-            self._server.run()
+            self._server.run(sockets=[self._sock])
         except (Exception, SystemExit) as e:
-            # uvicorn reports a bind failure (port in use, bad host) through
-            # SystemExit after logging, so catch both and surface it instead
-            # of leaving the thread silently dead.
+            # uvicorn reports startup failures through SystemExit after
+            # logging, so catch both and surface it instead of leaving the
+            # thread silently dead.
             self._bind_error = e
             logger.error(
-                "EncoderBootstrapServer bind failed on %s:%s: %s",
+                "EncoderBootstrapServer failed to start on %s:%s: %s",
                 self.host,
                 self.port,
                 e,
                 exc_info=True,
             )
+        finally:
+            # Wake wait_bound() whether startup succeeded or failed.
+            self._ready.set()
 
     @property
     def bind_error(self) -> Optional[BaseException]:
         return self._bind_error
 
     def wait_bound(self, timeout: float = 5.0) -> None:
-        """Block until the bootstrap HTTP server is reachable.
+        """Block until the uvicorn startup (including lifespan) completed.
 
-        Raises if uvicorn failed to bind (port in use, bad host) or the
-        server did not come up in time, so the prefill no longer starts with
-        a silently dead encoder registry.
+        The listening socket is already bound in the constructor, so this only
+        waits for the server loop to become ready.  Raises if startup failed or
+        did not finish in time, so a prefill never runs with a silently dead
+        encoder registry.
         """
-        deadline = time.monotonic() + timeout
-        probe_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
-        while time.monotonic() < deadline:
-            if self._bind_error is not None:
-                raise RuntimeError(
-                    f"EncoderBootstrapServer bind failed on {self.host}:{self.port}: "
-                    f"{self._bind_error}"
-                )
-            # A TCP connect alone is not enough: any unrelated listener on the
-            # port accepts it.  Require a real HTTP answer from /health.
-            try:
-                with socket.create_connection((probe_host, self.port), timeout=0.2) as conn:
-                    conn.sendall(
-                        b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n"
-                    )
-                    answer = conn.recv(64)
-                if answer.startswith(b"HTTP/") and b" 200" in answer[:16]:
-                    return
-            except OSError:
-                pass
-            time.sleep(0.05)
-        raise RuntimeError(
-            f"EncoderBootstrapServer did not start on {self.host}:{self.port} "
-            f"within {timeout:.1f}s"
-        )
+        if not self._ready.wait(timeout):
+            raise RuntimeError(
+                f"EncoderBootstrapServer did not start on {self.host}:{self.port} "
+                f"within {timeout:.1f}s"
+            )
+        if self._bind_error is not None:
+            raise RuntimeError(
+                f"EncoderBootstrapServer failed to start on "
+                f"{self.host}:{self.port}: {self._bind_error}"
+            )
 
     def close(self):
         if self._server is not None:
@@ -822,6 +1032,10 @@ class EncoderBootstrapServer:
         if self.thread.is_alive():
             self.thread.join(timeout=5)
             logger.info("EncoderBootstrapServer thread stopped")
+        try:
+            self._sock.close()
+        except OSError:
+            pass
 
 
 def _grpc_target(url: str) -> str:
@@ -1742,7 +1956,9 @@ class WaitingZmqRequest(WaitingMMRequestBase):
     def send_encode_request(self):
         async def _send_single_request(session, url, payload):
             try:
-                async with session.post(url, json=payload) as response:
+                async with session.post(
+                    url, json=payload, allow_redirects=False
+                ) as response:
                     response.raise_for_status()
                     return await response.text()
             except Exception as e:
@@ -2025,7 +2241,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         )
         for attempt in range(attempts):
             try:
-                return await session.post(url, json=payload, timeout=timeout)
+                return await session.post(
+                    url,
+                    json=payload,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
             except aiohttp.ClientConnectionError as error:
                 last_error = error
                 if attempt + 1 < attempts:
@@ -2084,6 +2305,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             session.post(
                 f"{self.encoder_urls[r['encoder_idx']]}/scheduler_receive_meta_data",
                 json={"req_id": r["req_id"], "part_idx": r["part_idx"]},
+                allow_redirects=False,
             )
             for r in encode_requests
         ]
@@ -2523,6 +2745,7 @@ class GlmWaitingRDMARequest(WaitingRDMARequest):
                         f"{url}/scheduler_receive_meta_data",
                         json={"req_id": route["req_id"], "part_idx": route["part_idx"]},
                         headers=headers,
+                        allow_redirects=False,
                     ) as response:
                         if not await self._check_encoder_responses(
                             [response], "/scheduler_receive_meta_data"
@@ -2566,7 +2789,10 @@ class GlmWaitingRDMARequest(WaitingRDMARequest):
                         "receive_count": self.receive_count,
                     }
                     async with session.post(
-                        f"{url}/send", json=payload, headers=headers
+                        f"{url}/send",
+                        json=payload,
+                        headers=headers,
+                        allow_redirects=False,
                     ) as response:
                         return await self._check_encoder_responses([response], "/send")
                 except Exception as error:
@@ -4083,6 +4309,7 @@ class MMReceiverHTTP(MMReceiverBase):
                     f"{effective_urls[encode_request['encoder_idx']]}/{endpoint_encode}",
                     json=encode_request,
                     headers={"Request-Id": encode_request["req_id"]},
+                    allow_redirects=False,
                 )
                 for encode_request in encode_requests
             ]

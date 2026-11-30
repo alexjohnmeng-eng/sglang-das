@@ -183,6 +183,7 @@ def _register_encoder_url_with_bootstrap():
                 json=payload,
                 headers=headers,
                 timeout=request_timeout,
+                allow_redirects=False,
             )
             if resp.status_code == 200:
                 logger.info(
@@ -223,13 +224,21 @@ def _register_encoder_url_with_bootstrap():
     ).start()
 
 
-def _unregister_encoder_url_from_bootstrap(extra_urls: Optional[List[str]] = None):
+def _unregister_encoder_url_from_bootstrap(
+    extra_urls: Optional[List[str]] = None, retire: bool = True
+):
     host = get_serving().host
     if not host or host in ("0.0.0.0", "::"):
         host = get_local_ip_auto(get_serving().host)
     scheme = "https" if get_serving().ssl_certfile else "http"
     encoder_url = NetworkAddress(host, get_serving().port).to_url(scheme)
-    payload = {"url": encoder_url}
+    # instance_id makes the DELETE generation-aware: a delayed DELETE from
+    # this encoder must not remove a newer instance at the same URL.
+    payload = {
+        "url": encoder_url,
+        "instance_id": _ENCODER_INSTANCE_ID,
+        "retire": retire,
+    }
     token = envs.SGLANG_ENCODER_BOOTSTRAP_TOKEN.get()
     headers = {"Authorization": f"Bearer {token}"} if token else None
 
@@ -246,6 +255,7 @@ def _unregister_encoder_url_from_bootstrap(extra_urls: Optional[List[str]] = Non
                 json=payload,
                 headers=headers,
                 timeout=2.0,
+                allow_redirects=False,
             )
             if resp.status_code == 200:
                 logger.info(

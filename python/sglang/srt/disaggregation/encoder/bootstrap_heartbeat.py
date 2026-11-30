@@ -21,6 +21,7 @@ from typing import Callable, Dict, Iterable, List, Optional
 logger = logging.getLogger(__name__)
 
 PostFn = Callable[[str, dict, float], bool]
+DeleteFn = Callable[[str, dict, float], bool]
 
 
 def _dedupe_urls(urls: Iterable[str]) -> List[str]:
@@ -54,6 +55,9 @@ def _default_post(
             json=payload,
             headers=headers,
             timeout=timeout,
+            # A redirect would escape the configured prefill origin; treat it
+            # as a failed attempt instead of following it.
+            allow_redirects=False,
         )
         if resp.status_code != 200:
             logger.warning(
@@ -83,6 +87,45 @@ def _default_post(
         return True
     except Exception as error:  # noqa: BLE001 - any transport error means retry
         logger.debug("Register attempt to %s failed: %s", bootstrap_url, error)
+    return False
+
+
+def _default_delete(
+    bootstrap_url: str, payload: dict, timeout: float, token: str = ""
+) -> bool:
+    import requests
+
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    try:
+        resp = requests.delete(
+            f"{bootstrap_url}/unregister_encoder_url",
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if resp.status_code != 200:
+            logger.warning(
+                "Bootstrap %s returned %s on unregister: %s",
+                bootstrap_url,
+                resp.status_code,
+                resp.text[:200],
+            )
+            return False
+        try:
+            body = resp.json()
+        except ValueError:
+            return True  # legacy prefill answers 200 with a plain "OK"
+        if isinstance(body, dict) and body.get("accepted") is False:
+            logger.warning(
+                "Bootstrap %s rejected encoder unregister: %s",
+                bootstrap_url,
+                body.get("reason") or "rejected",
+            )
+            return False
+        return True
+    except Exception as error:  # noqa: BLE001 - best effort
+        logger.debug("Unregister from %s failed: %s", bootstrap_url, error)
     return False
 
 
@@ -120,6 +163,7 @@ class BootstrapHeartbeat:
         instance_id: str = "",
         token: str = "",
         post_fn: Optional[PostFn] = None,
+        delete_fn: Optional[DeleteFn] = None,
         heartbeat_s: float = 15.0,
         max_backoff_s: float = 60.0,
         request_timeout_s: float = 5.0,
@@ -129,10 +173,18 @@ class BootstrapHeartbeat:
         self.instance_id = instance_id
         self.token = token
         self.post_fn = post_fn or self._make_default_post(token)
+        self.delete_fn = delete_fn or self._make_default_delete(token)
         self.heartbeat_s = max(float(heartbeat_s), 0.0)
         self.max_backoff_s = max(float(max_backoff_s), self.heartbeat_s, 1e-3)
         self.request_timeout_s = request_timeout_s
         self._payload = {"url": self.encoder_url, "instance_id": self.instance_id}
+        # retire=False: removing a target is an unbinding, not a retirement,
+        # so re-adding the same prefill later accepts this generation again.
+        self._unregister_payload = {
+            "url": self.encoder_url,
+            "instance_id": self.instance_id,
+            "retire": False,
+        }
         self._enabled = self.heartbeat_s > 0
         self._stop = threading.Event()
         self._lock = threading.RLock()
@@ -151,6 +203,16 @@ class BootstrapHeartbeat:
 
         return _post
 
+    @staticmethod
+    def _make_default_delete(token: str) -> DeleteFn:
+        if not token:
+            return _default_delete
+
+        def _delete(bootstrap_url: str, payload: dict, timeout: float) -> bool:
+            return _default_delete(bootstrap_url, payload, timeout, token=token)
+
+        return _delete
+
     def start(self) -> None:
         with self._lock:
             if self._started or self._stopped:
@@ -164,9 +226,11 @@ class BootstrapHeartbeat:
     def update_targets(self, urls: Iterable[str]) -> None:
         """Add / remove targets without disturbing the surviving ones.
 
-        New URLs get their own thread; removed URLs have their stop event set
-        and the thread joined (bounded by ``request_timeout_s``).  Calling
-        before :meth:`start` or after :meth:`stop` is a no-op.
+        New URLs get their own thread; removed URLs have their stop event set,
+        the thread joined (bounded by ``request_timeout_s``), and then a
+        best-effort ``retire=False`` DELETE is sent so the prefill stops
+        routing the encoder to them.  Calling before :meth:`start` or after
+        :meth:`stop` is a no-op.
         """
         new_urls = _dedupe_urls(urls)
         removed: List[_Target] = []
@@ -182,10 +246,27 @@ class BootstrapHeartbeat:
                     self._add_target_locked(url)
             self.bootstrap_urls = list(new_urls)
 
+        # Stop the heartbeat before the DELETE: a POST still in flight could
+        # otherwise re-register the URL right after we unbind it.
         for target in removed:
             target.stop_event.set()
         for target in removed:
             target.thread.join(self.request_timeout_s)
+        for target in removed:
+            self._send_unregister(target.url)
+
+    def _send_unregister(self, bootstrap_url: str) -> None:
+        """Best-effort ``retire=False`` DELETE for a removed target."""
+        if self.delete_fn is None:
+            return
+        try:
+            self.delete_fn(
+                bootstrap_url, self._unregister_payload, self.request_timeout_s
+            )
+        except Exception:  # noqa: BLE001 - removal must never raise
+            logger.debug(
+                "Unregister from %s failed", bootstrap_url, exc_info=True
+            )
 
     def current_targets(self) -> List[str]:
         """Snapshot of the bootstrap URLs this heartbeat is posting to."""

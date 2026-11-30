@@ -151,10 +151,20 @@ def test_update_targets_adds_and_removes():
             counts[url] = counts.get(url, 0) + 1
         return True
 
+    deletes = []
+    delete_lock = threading.Lock()
+
+    def delete(url, payload, timeout):
+        with delete_lock:
+            deletes.append((url, dict(payload)))
+        return True
+
     heartbeat = BootstrapHeartbeat(
         "http://encoder:8000",
         ["http://prefill-a"],
+        instance_id="iid",
         post_fn=post,
+        delete_fn=delete,
         heartbeat_s=HEARTBEAT,
     )
     heartbeat.start()
@@ -166,12 +176,24 @@ def test_update_targets_adds_and_removes():
             ["http://prefill-b", "http://prefill-b", "http://prefill-a"]
         )
         assert _wait_until(lambda: counts.get("http://prefill-b", 0) >= 2)
+        assert deletes == []
 
         heartbeat.update_targets(["http://prefill-b"])
         frozen = counts.get("http://prefill-a", 0)
         time.sleep(HEARTBEAT * 4)
         assert counts.get("http://prefill-a", 0) == frozen
         assert counts.get("http://prefill-b", 0) > 2
+        # Removing a target unbinds it (retire=False) so a re-add works.
+        assert deletes == [
+            (
+                "http://prefill-a",
+                {
+                    "url": "http://encoder:8000",
+                    "instance_id": "iid",
+                    "retire": False,
+                },
+            )
+        ]
     finally:
         heartbeat.stop(timeout=1.0)
 
@@ -185,7 +207,7 @@ def test_token_sent_as_bearer_header(monkeypatch):
 
     import requests
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
@@ -220,7 +242,7 @@ def test_no_token_omits_auth_header(monkeypatch):
 
     import requests
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         captured["headers"] = headers
         return _Resp()
 
@@ -325,7 +347,7 @@ def test_policy_rejection_is_a_failure(monkeypatch):
 
     import requests
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         return _JsonResp({"accepted": False, "reason": "max encoder URLs reached"})
 
     monkeypatch.setattr(requests, "post", fake_post)
@@ -354,7 +376,7 @@ def test_trailing_slashes_are_normalized(monkeypatch):
 
     import requests
 
-    def fake_post(url, json=None, headers=None, timeout=None):
+    def fake_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
         captured["url"] = url
         return _JsonResp({"accepted": True})
 
@@ -372,9 +394,41 @@ def test_trailing_slashes_are_normalized(monkeypatch):
     assert captured["url"] == "http://prefill:30000/register_encoder_url"
 
 
+def test_default_delete_does_not_follow_redirects(monkeypatch):
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"accepted": True, "removed": True}
+
+    import requests
+
+    def fake_delete(
+        url, json=None, headers=None, timeout=None, allow_redirects=None
+    ):
+        captured.update(url=url, json=json, allow_redirects=allow_redirects)
+        return _Resp()
+
+    monkeypatch.setattr(requests, "delete", fake_delete)
+
+    from sglang.srt.disaggregation.encoder import bootstrap_heartbeat as bh
+
+    payload = {"url": "http://enc", "instance_id": "iid", "retire": False}
+    assert bh._default_delete("http://prefill:30000", payload, 1.0) is True
+    assert captured["url"] == "http://prefill:30000/unregister_encoder_url"
+    assert captured["json"] == payload
+    assert captured["allow_redirects"] is False
+
+
 def test_current_targets_tracks_updates():
     heartbeat = BootstrapHeartbeat(
-        "http://encoder:8000", ["http://prefill-a"], heartbeat_s=HEARTBEAT
+        "http://encoder:8000",
+        ["http://prefill-a"],
+        heartbeat_s=HEARTBEAT,
+        delete_fn=lambda url, payload, timeout: True,
     )
     heartbeat.start()
     try:

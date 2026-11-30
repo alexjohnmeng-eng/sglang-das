@@ -37,9 +37,13 @@ class TestEncoderMultiTokenizerGuard(CustomTestCase):
         self.assertIn("--tokenizer-worker-num 1", message)
 
     def test_allows_static_encoder_urls_with_multiple_workers(self):
-        # With a static --encoder-urls list every worker can route; only the
-        # dynamic registry is forked, so this is a warning, not an error.
-        with self.assertLogs("sglang.srt.arg_groups.pd_disaggregation_hook", "WARNING"):
+        # With a static --encoder-urls list every worker can route; each
+        # worker skips EncoderBootstrapServer (see TokenizerManager), so
+        # dynamic registration is disabled rather than forked.  This is a
+        # warning, not an error.
+        with self.assertLogs(
+            "sglang.srt.arg_groups.pd_disaggregation_hook", "WARNING"
+        ) as logs:
             _reject_multi_tokenizer_language_only(
                 _cfg(
                     language_only=True,
@@ -47,6 +51,9 @@ class TestEncoderMultiTokenizerGuard(CustomTestCase):
                     encoder_urls=["http://encoder:30005"],
                 )
             )
+        message = "\n".join(logs.output)
+        self.assertIn("dynamic encoder registration is disabled", message)
+        self.assertIn("--tokenizer-worker-num 1", message)
 
     def test_allows_language_only_with_single_worker(self):
         _reject_multi_tokenizer_language_only(

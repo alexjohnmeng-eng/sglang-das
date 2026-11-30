@@ -803,23 +803,37 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
         if get_disagg().language_only:
-            from sglang.srt.disaggregation.encoder.receiver import (
-                EncoderBootstrapServer,
-            )
-
             # Shared mutable URL list: the bootstrap server appends / removes
             # entries as encoders register, the receiver reads from the same
             # list.  Pre-populated with static --encoder-urls so the legacy
             # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
-            # Fail startup if the port is taken: a silently dead bootstrap
-            # thread would leave the prefill with a frozen encoder registry.
-            self.encoder_bootstrap_server.wait_bound()
+            if get_serving().tokenizer_worker_num > 1:
+                # Each tokenizer worker is a separate process.  Starting the
+                # bootstrap server in every worker would bind-fight and fork
+                # the registry: only one worker would own the listener, so
+                # dynamic registrations would be invisible to the others.
+                # Skip it everywhere; static --encoder-urls still route.
+                logger.warning(
+                    "language-only prefill with %d tokenizer workers: dynamic "
+                    "encoder registration is disabled (only static "
+                    "--encoder-urls are used). Use --tokenizer-worker-num 1 "
+                    "for dynamic discovery.",
+                    get_serving().tokenizer_worker_num,
+                )
+            else:
+                from sglang.srt.disaggregation.encoder.receiver import (
+                    EncoderBootstrapServer,
+                )
+
+                self.encoder_bootstrap_server = EncoderBootstrapServer(
+                    host=get_serving().host,
+                    port=get_disagg().encoder_bootstrap_port,
+                    urls=self.encoder_urls,
+                )
+                # The listening socket is bound in the constructor (a taken
+                # port raises there); this waits for uvicorn startup.
+                self.encoder_bootstrap_server.wait_bound()
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,

@@ -329,14 +329,13 @@ def _reject_multi_tokenizer_language_only(cfg: Any) -> None:
     """
     if cfg.language_only and cfg.tokenizer_worker_num > 1:
         if cfg.encoder_urls:
-            # Static --encoder-urls keeps every worker's registry usable;
-            # only dynamic registrations land on the worker that won the
-            # bootstrap-port bind.
+            # Every worker skips EncoderBootstrapServer in this mode (see
+            # TokenizerManager.init_disaggregation), so the static list is the
+            # only routing source -- consistently in all workers.
             logger.warning(
                 "language-only prefill with %d tokenizer workers: dynamic "
-                "encoder registrations reach only the worker that bound "
-                "--encoder-bootstrap-port; static --encoder-urls still route. "
-                "Prefer --tokenizer-worker-num 1 for dynamic discovery.",
+                "encoder registration is disabled; only static --encoder-urls "
+                "are used. Use --tokenizer-worker-num 1 for dynamic discovery.",
                 cfg.tokenizer_worker_num,
             )
             return

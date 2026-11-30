@@ -95,6 +95,80 @@ def test_upgrade_from_legacy_to_instance_id_is_new_generation():
 
 
 # --------------------------------------------------------------------------- #
+# Generation-safe replacement / DELETE                                      #
+# --------------------------------------------------------------------------- #
+def test_stale_delete_does_not_remove_new_instance():
+    registry = EncoderRegistry()
+    registry.register(URL, "old")
+    registry.register(URL, "new")  # rolling replacement at the same URL
+
+    # A delayed DELETE from the retired instance must not drop its successor.
+    assert registry.unregister(URL, "old") is False
+    assert registry.list_urls() == [URL]
+    assert registry.instance_id(URL) == "new"
+    assert registry.tombstone(URL) is None
+
+    # The current instance's DELETE still works.
+    assert registry.unregister(URL, "new") is True
+    assert registry.list_urls() == []
+    assert registry.tombstone(URL) == "new"
+
+
+def test_replaced_generation_cannot_re_register():
+    registry = EncoderRegistry()
+    registry.register(URL, "old")
+    registry.register(URL, "new")
+
+    result = registry.register(URL, "old")
+    assert result.accepted is False
+    assert "retired" in result.reason
+    assert registry.instance_id(URL) == "new"
+
+
+def test_generation_superseded_tombstone_stays_retired():
+    registry = EncoderRegistry()
+    registry.register(URL, "old")
+    registry.unregister(URL)  # tombstone "old"
+    assert registry.register(URL, "new").accepted is True  # clears tombstone
+
+    # A later heartbeat from the tombstoned generation is still stale.
+    result = registry.register(URL, "old")
+    assert result.accepted is False
+    assert registry.instance_id(URL) == "new"
+
+
+def test_unregister_without_retire_allows_same_instance_again():
+    registry = EncoderRegistry()
+    registry.register(URL, "abc")
+    assert registry.unregister(URL, "abc", retire=False) is True
+    assert registry.tombstone(URL) is None
+    assert registry.list_urls() == []
+    # Unbinding is not retirement: the same instance may re-bind.
+    assert registry.register(URL, "abc").accepted is True
+
+
+def test_stale_nonretiring_delete_does_not_remove_new_instance():
+    registry = EncoderRegistry()
+    registry.register(URL, "old")
+    registry.register(URL, "new")
+    assert registry.unregister(URL, "old", retire=False) is False
+    assert registry.list_urls() == [URL]
+    assert registry.instance_id(URL) == "new"
+
+
+def test_retired_generations_are_bounded():
+    registry = EncoderRegistry()
+    for index in range(40):
+        registry.register(URL, f"gen-{index}")
+
+    retired = registry._retired.get(URL, [])
+    assert len(retired) <= registry._max_retired_per_url
+    # Oldest generations fall out first; the newest replacement is still there.
+    assert "gen-0" not in retired
+    assert "gen-38" in retired  # gen-39 is the current generation
+
+
+# --------------------------------------------------------------------------- #
 # Health state preservation                                                  #
 # --------------------------------------------------------------------------- #
 def test_repeat_same_generation_keeps_fail_count():
@@ -216,8 +290,9 @@ class _FakeSession:
         self._statuses = list(statuses)
         self.requested = []
 
-    def get(self, url):
+    def get(self, url, **kwargs):
         self.requested.append(url)
+        self.last_kwargs = kwargs
         return _FakeResponse(self._statuses.pop(0))
 
 
@@ -225,6 +300,13 @@ def test_probe_falls_back_to_health_on_404():
     session = _FakeSession([404, 200])
     assert asyncio.run(probe_with_fallback(session, URL, "/live")) is True
     assert session.requested == [f"{URL}/live", f"{URL}/health"]
+    # Redirects must not be followed: the allowlist binds the origin only.
+    assert session.last_kwargs.get("allow_redirects") is False
+
+
+def test_probe_rejects_redirect_status():
+    session = _FakeSession([302])
+    assert asyncio.run(probe_with_fallback(session, URL, "/live")) is False
 
 
 def test_probe_does_not_fall_back_on_other_status():
@@ -291,6 +373,51 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
 
 
+# --------------------------------------------------------------------------- #
+# Health probe snapshots / revival cap                                       #
+# --------------------------------------------------------------------------- #
+def test_prepare_health_round_snapshots_generations():
+    registry = EncoderRegistry()
+    registry.register(URL, "abc")
+    _, candidates = registry.prepare_health_round(0.0, 0.0)
+    assert candidates == [(URL, "abc")]
+
+
+def test_health_result_for_replaced_generation_is_dropped():
+    registry = EncoderRegistry()
+    registry.register(URL, "old")
+    _, candidates = registry.prepare_health_round(0.0, 0.0)
+
+    # The encoder is replaced while the probe is in flight: the result must
+    # not evict (or revive) the successor.
+    registry.register(URL, "new")
+    evicted, revived = registry.apply_health_results(
+        list(zip(candidates, [False])), now=1.0, fail_threshold=1
+    )
+    assert evicted == []
+    assert revived == []
+    assert registry.list_urls() == [URL]
+    assert registry.instance_id(URL) == "new"
+
+
+def test_revival_respects_max_urls():
+    registry = EncoderRegistry(max_urls=1)
+    registry.register(URL, "a")
+    registry.apply_health_results([(URL, False)], now=0.0, fail_threshold=1)
+    assert registry.is_evicted(URL) is True
+
+    # Another encoder takes the only slot while URL is evicted.
+    assert registry.register("http://10.0.0.2:8000", "b").accepted is True
+    assert registry.list_urls() == ["http://10.0.0.2:8000"]
+
+    evicted, revived = registry.apply_health_results(
+        [((URL, "a"), True)], now=1.0, fail_threshold=1
+    )
+    assert revived == []
+    assert registry.is_evicted(URL) is True
+    assert registry.list_urls() == ["http://10.0.0.2:8000"]
+
+
 def test_evicted_encoder_is_not_revived_by_same_generation_heartbeat():
     registry = EncoderRegistry()
     registry.register(URL, "abc")
@@ -328,7 +455,7 @@ def test_tombstones_are_bounded():
     assert len(registry._tombstone_order) <= registry._max_tombstones
 
 
-def test_wait_bound_raises_when_port_is_taken():
+def test_port_conflict_raises_in_constructor():
     import socket
 
     from sglang.srt.disaggregation.encoder.receiver import EncoderBootstrapServer
@@ -337,12 +464,23 @@ def test_wait_bound_raises_when_port_is_taken():
     blocker.bind(("127.0.0.1", 0))
     blocker.listen(1)
     port = blocker.getsockname()[1]
+    try:
+        with pytest.raises(OSError):
+            EncoderBootstrapServer(
+                host="127.0.0.1", port=port, urls=[], health_check_interval=0
+            )
+    finally:
+        blocker.close()
+
+
+def test_wait_bound_returns_after_startup():
+    from sglang.srt.disaggregation.encoder.receiver import EncoderBootstrapServer
+
     server = EncoderBootstrapServer(
-        host="127.0.0.1", port=port, urls=[], health_check_interval=0
+        host="127.0.0.1", port=0, urls=[], health_check_interval=0
     )
     try:
-        with pytest.raises(RuntimeError):
-            server.wait_bound(timeout=1.5)
+        server.wait_bound(timeout=5.0)
+        assert server.bind_error is None
     finally:
         server.close()
-        blocker.close()
