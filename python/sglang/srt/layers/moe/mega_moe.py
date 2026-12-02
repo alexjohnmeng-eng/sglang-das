@@ -639,19 +639,50 @@ def forward_mega_moe(
                         cuda_graph_max_tokens_per_rank=None,
                         quant_mode="w4a8",
                     )
-                    w4a8_ext.quant_int8_d5120(hidden_states, buf.x, buf.x_sf)
-                    pre_staged_w4a8_buf = buf
                     gate_up = getattr(getattr(moe, "shared_experts", None), "gate_up_proj", None)
                     qm = getattr(gate_up, "quant_method", None) if gate_up is not None else None
+                    use_shared_prequant = False
                     if qm is not None:
                         if not getattr(qm, "supports_prequantized_input", False) and hasattr(qm, "enable_prequantized_input"):
                             qm.enable_prequantized_input(gate_up)
-                        if getattr(qm, "supports_prequantized_input", False):
+                        use_shared_prequant = bool(getattr(qm, "supports_prequantized_input", False))
+                    if use_shared_prequant and os.environ.get("SGLANG_HCU_W4A8_CACHED_SHARED_QUANT", "1") == "1":
+                        q_local = getattr(buf, "_shared_q_local", None)
+                        sf_local = getattr(buf, "_shared_sf_local", None)
+                        if (
+                            q_local is None
+                            or q_local.shape[0] < num_max_tokens_per_rank
+                            or q_local.device != hidden_states.device
+                        ):
+                            q_local = torch.empty(
+                                (num_max_tokens_per_rank, 5120),
+                                dtype=torch.int8,
+                                device=hidden_states.device,
+                            )
+                            sf_local = torch.empty(
+                                (num_max_tokens_per_rank,),
+                                dtype=torch.float32,
+                                device=hidden_states.device,
+                            )
+                            buf._shared_q_local = q_local
+                            buf._shared_sf_local = sf_local
+                        w4a8_ext.quant_int8_d5120(
+                            hidden_states, buf.x, buf.x_sf, q_local, sf_local
+                        )
+                        shared_pre_quant = Int8PerTokenInput(
+                            x=hidden_states,
+                            q=q_local[:num_tokens],
+                            scale=sf_local[:num_tokens].unsqueeze(-1),
+                        )
+                    else:
+                        w4a8_ext.quant_int8_d5120(hidden_states, buf.x, buf.x_sf)
+                        if use_shared_prequant:
                             shared_pre_quant = Int8PerTokenInput(
                                 x=hidden_states,
                                 q=buf.x[:num_tokens],
                                 scale=buf.x_sf[:num_tokens].unsqueeze(-1),
                             )
+                    pre_staged_w4a8_buf = buf
         except Exception:
             pre_staged_w4a8_buf = None
             shared_pre_quant = None

@@ -123,7 +123,7 @@ def can_use_woa_rope_int8(
         return False
     return (
         o.is_cuda and o.ndim == 3 and o.dtype is torch.bfloat16
-        and 256 <= o.shape[0] <= 4096 and o.shape[1:] == (128, 256)
+        and 256 <= o.shape[0] <= 4096 and o.shape[1:] == (64, 512)
         and groups == 8 and rank == 1024 and rope_dim == 64
         and o.is_contiguous() and o.data_ptr() % 16 == 0
         and output_dtype in (None, torch.bfloat16)

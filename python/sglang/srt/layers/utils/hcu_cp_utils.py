@@ -358,6 +358,21 @@ def _interleave_cp_output(output_tensor, cp_size):
                 interleave_cp_output_segmented_,
             )
             return interleave_cp_output_segmented_(output_tensor, cp_size)
+        # Non-power-of-two tail chunks (e.g. 11962, 8022 rows) miss LightOp's
+        # short_cycles path and fall into serial general_cycles (2.75-7.0 ms/call).
+        # Out-of-place transpose+reshape is ~0.05 ms and bit-exact.
+        if (
+            rows > 0
+            and (rows & (rows - 1)) != 0
+            and rows <= 16384
+            and os.getenv("SGLANG_DSV41_CP_OUTPUT_OUTOFPLACE_NONPOT", "1") == "1"
+        ):
+            out_shape = output_tensor.shape
+            return (
+                output_tensor.view(cp_size, -1, *out_shape[1:])
+                .transpose(0, 1)
+                .reshape(out_shape)
+            )
         from lightop.attention.cp_output import interleave_cp_output_
 
         return interleave_cp_output_(output_tensor, cp_size)
