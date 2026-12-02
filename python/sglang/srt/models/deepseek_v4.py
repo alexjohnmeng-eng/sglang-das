@@ -2985,6 +2985,30 @@ class MQALayer(MqaAttentionBase):
                 self.use_fused_wo_a and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
+            fuse_hcu_rope_wo_a_int8 = False
+            if (
+                self.wo_a_int8
+                and inv_rope is None
+                and not fuse_rope_wo_a
+                and not _is_npu
+                and _is_hcu
+            ):
+                from sglang.kernels.ops.gemm.woa_int8 import (
+                    can_use_woa_rope_int8,
+                    woa_rope_int8,
+                )
+
+                fuse_hcu_rope_wo_a_int8 = can_use_woa_rope_int8(
+                    o,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale,
+                    self.freqs_cis,
+                    positions,
+                    self.n_local_groups,
+                    self.o_lora_rank,
+                    self.qk_rope_head_dim,
+                )
+
             if _is_npu:
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, o.dtype, inverse=True
@@ -2996,7 +3020,7 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a:
+            elif inv_rope is None and not fuse_rope_wo_a and not fuse_hcu_rope_wo_a_int8:
                 # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
@@ -3006,9 +3030,18 @@ class MQALayer(MqaAttentionBase):
                     inverse=True,
                 )
 
-            o = o.view(o.shape[0], self.n_local_groups, -1)
+            if not fuse_hcu_rope_wo_a_int8:
+                o = o.view(o.shape[0], self.n_local_groups, -1)
 
-            if self.wo_a_int8:
+            if fuse_hcu_rope_wo_a_int8:
+                o = woa_rope_int8(
+                    o,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale,
+                    self.freqs_cis,
+                    positions,
+                )
+            elif self.wo_a_int8:
                 o = channelwise_int8.grouped(
                     o, self.wo_a, self.n_local_groups, self.o_lora_rank
                 )

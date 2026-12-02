@@ -605,11 +605,81 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    pre_staged_w4a8_buf = None
+    shared_pre_quant = None
+    fuse_w4a8_combine = (
+        is_w4a8
+        and _is_hcu
+        and not fork_mega_moe
+        and not fused_shared
+        and os.environ.get("SGLANG_HCU_W4A8_FUSED_IO", "1") == "1"
+    )
+    if fuse_w4a8_combine and num_tokens > 0 and hidden_states.dtype == torch.bfloat16 and hidden_states.shape[1] == 5120 and hidden_states.is_contiguous():
+        try:
+            from megamoe.dcu_megamoe_opt import w4a8_ext
+            from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+            from sglang.srt.runtime_context import get_parallel
+
+            if hasattr(w4a8_ext, "quant_int8_d5120"):
+                ep_group = get_parallel().moe_ep_group.device_group
+                num_max_tokens_per_rank = (
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+                )
+                if num_tokens <= num_max_tokens_per_rank:
+                    buf = _get_mega_moe_symm_buffer(
+                        ep_group,
+                        num_experts=moe.experts.num_experts,
+                        num_max_tokens_per_rank=num_max_tokens_per_rank,
+                        num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+                        hidden=moe.config.hidden_size,
+                        intermediate_hidden=moe.config.moe_intermediate_size,
+                        num_shared_experts=0,
+                        mma_type=_mega_moe_mma_type(moe.experts),
+                        runtime=get_hcu_mega_moe_runtime(),
+                        cuda_graph_max_tokens_per_rank=None,
+                        quant_mode="w4a8",
+                    )
+                    w4a8_ext.quant_int8_d5120(hidden_states, buf.x, buf.x_sf)
+                    pre_staged_w4a8_buf = buf
+                    gate_up = getattr(getattr(moe, "shared_experts", None), "gate_up_proj", None)
+                    qm = getattr(gate_up, "quant_method", None) if gate_up is not None else None
+                    if qm is not None:
+                        if not getattr(qm, "supports_prequantized_input", False) and hasattr(qm, "enable_prequantized_input"):
+                            qm.enable_prequantized_input(gate_up)
+                        if getattr(qm, "supports_prequantized_input", False):
+                            shared_pre_quant = Int8PerTokenInput(
+                                x=hidden_states,
+                                q=buf.x[:num_tokens],
+                                scale=buf.x_sf[:num_tokens].unsqueeze(-1),
+                            )
+        except Exception:
+            pre_staged_w4a8_buf = None
+            shared_pre_quant = None
+
+    shared_output = None if fused_shared else moe._forward_shared_experts(
+        hidden_states, pre_quant_input=shared_pre_quant
+    )
+    fused_shared_out = (
+        shared_output
+        if (
+            fuse_w4a8_combine
+            and shared_output is not None
+            and shared_output.dtype == torch.bfloat16
+            and shared_output.is_contiguous()
+            and shared_output.shape == (num_tokens, moe.config.hidden_size)
+        )
+        else None
+    )
 
     with mega_stream_ctx:
         y = _run_mega_routed(
-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            pre_staged_w4a8_buf=pre_staged_w4a8_buf,
+            fused_shared_out=fused_shared_out,
         )
 
     if fork_mega_moe:
@@ -617,7 +687,7 @@ def forward_mega_moe(
         if eager_w4a8_overlap:
             y.record_stream(current_stream)
 
-    if shared_output is not None:
+    if shared_output is not None and fused_shared_out is None:
         y.add_(shared_output)
     return y
 
@@ -628,6 +698,9 @@ def _run_mega_routed(
     forward_batch: Optional[ForwardBatch],
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
+    *,
+    pre_staged_w4a8_buf=None,
+    fused_shared_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
@@ -698,6 +771,8 @@ def _run_mega_routed(
         ),
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
+        pre_staged_w4a8_buf=pre_staged_w4a8_buf,
+        fused_shared_out=fused_shared_out,
     )
 
 
@@ -716,6 +791,8 @@ def run_mega_routed_experts(
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
+    pre_staged_w4a8_buf=None,
+    fused_shared_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     from sglang.srt.runtime_context import get_parallel
@@ -781,6 +858,10 @@ def run_mega_routed_experts(
     if _is_hcu:
         is_w4a8 = getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
         if is_w4a8:
+            fuse_post = (
+                top_k == 6
+                and os.environ.get("SGLANG_HCU_W4A8_FUSED_IO", "1") == "1"
+            )
             y = _run_standalone_hcu_w4a8_mega_moe(
                 hidden_states,
                 topk_ids,
@@ -788,9 +869,15 @@ def run_mega_routed_experts(
                 experts,
                 buf,
                 activation_clamp=activation_clamp,
+                x_pre_staged=(pre_staged_w4a8_buf is buf),
+                routed_scaling_factor=(routed_scaling_factor if fuse_post else 1.0),
+                shared_out=(fused_shared_out if fuse_post else None),
             )
-            if routed_scaling_factor != 1.0:
-                y.mul_(routed_scaling_factor)
+            if not fuse_post:
+                if routed_scaling_factor != 1.0:
+                    y.mul_(routed_scaling_factor)
+                if fused_shared_out is not None:
+                    y.add_(fused_shared_out)
             return y
         run_hcu = (
             _run_standalone_hcu_w8a8_mega_moe
@@ -1035,18 +1122,41 @@ def _run_standalone_hcu_w8a8_mega_moe(
 
 
 def _run_standalone_hcu_w4a8_mega_moe(
-    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    experts,
+    buf,
+    *,
+    activation_clamp=None,
+    x_pre_staged: bool = False,
+    routed_scaling_factor: float = 1.0,
+    shared_out: Optional[torch.Tensor] = None,
 ):
-    from lightop.quant import per_token_quant_int8
+    from megamoe.dcu_megamoe_opt import w4a8_ext
     from megamoe.w4a8 import w4a8_mega_moe
 
     tokens, hidden = hidden_states.shape
     if tokens:
-        qx, scale = per_token_quant_int8(hidden_states)
-        buf.x[:tokens].copy_(qx)
-        buf.x_sf[:tokens].copy_(scale.reshape(-1))
-        buf.topk_idx[:tokens].copy_(topk_ids)
-        buf.topk_weights[:tokens].copy_(topk_weights)
+        if not x_pre_staged:
+            if (
+                hidden == 5120
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hasattr(w4a8_ext, "quant_int8_d5120")
+            ):
+                w4a8_ext.quant_int8_d5120(hidden_states, buf.x, buf.x_sf)
+            else:
+                from lightop.quant import per_token_quant_int8
+
+                qx, scale = per_token_quant_int8(hidden_states)
+                buf.x[:tokens].copy_(qx)
+                buf.x_sf[:tokens].copy_(scale.reshape(-1))
+        if hasattr(w4a8_ext, "stage_topk6_routes") and topk_weights.dtype == torch.float32:
+            w4a8_ext.stage_topk6_routes(topk_ids, topk_weights, buf.topk_idx, buf.topk_weights)
+        else:
+            buf.topk_idx[:tokens].copy_(topk_ids)
+            buf.topk_weights[:tokens].copy_(topk_weights)
     y = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
     # Empty ranks still participate in routing and both peer-memory barriers.
     w4a8_mega_moe(
@@ -1056,6 +1166,8 @@ def _run_standalone_hcu_w4a8_mega_moe(
         buf,
         activation_clamp=activation_clamp,
         combine_group_map=getattr(experts, "mega_w4a8_combine_groups", None),
+        routed_scaling_factor=routed_scaling_factor,
+        shared_out=shared_out,
     )
     return y
 
