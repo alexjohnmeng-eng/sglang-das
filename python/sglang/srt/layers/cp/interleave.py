@@ -369,21 +369,34 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
         padded_x[:local_logical_len] = x[:local_logical_len]
 
-        with use_symmetric_memory(
-            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
-        ):
-            gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
-        attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
+        actual = metadata.per_rank_actual_token
+        equal_full = (
+            metadata.gather_index is None
+            and total_tokens == self.cp_size * physical_rank_len
+            and all(int(n) == physical_rank_len for n in actual)
+        )
+        from sglang.srt.layers.utils.hcu_cp_utils import try_hcu_ipc_cp_all_gather
+
+        ipc_gathered = try_hcu_ipc_cp_all_gather(
+            padded_x, self.cp_size, interleave=equal_full
+        )
+        if ipc_gathered is not None:
+            if equal_full:
+                return ipc_gathered
+            gathered = ipc_gathered
+        else:
+            with use_symmetric_memory(
+                get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+            ):
+                gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
+            attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
 
         if metadata.gather_index is not None:
             return gathered.index_select(0, metadata.gather_index)
 
         # Equal per-rank lengths: one interleave copy restores the original
         # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
+        if equal_full:
             return (
                 gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
                 .transpose(0, 1)

@@ -16,10 +16,11 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import get_cpu_ids_by_node, is_cuda, is_xpu
+from sglang.srt.utils import get_cpu_ids_by_node, is_cuda, is_hip, is_xpu
 
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
+_is_hip = is_hip()
 
 logger = logging.getLogger(__name__)
 
@@ -380,7 +381,7 @@ def _is_numa_available() -> bool:
     Check if NUMA is available and not already configured externally.
     A host where only CPU affinity can be set (a container without SYS_NICE) counts.
     """
-    if not (_is_cuda or _is_xpu):
+    if not (_is_cuda or _is_hip or _is_xpu):
         return False
 
     # Check if this is a numa system.
@@ -407,6 +408,21 @@ def _query_numa_node_for_gpu(device_id: int):
     """
     if _is_xpu:
         return _query_numa_node_for_xpu(device_id)
+
+    if _is_hip:
+        try:
+            props = torch.cuda.get_device_properties(device_id)
+            pci_path = (
+                f"/sys/bus/pci/devices/"
+                f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0/numa_node"
+            )
+            if os.path.isfile(pci_path):
+                node = int(Path(pci_path).read_text().strip())
+                if node >= 0:
+                    return [node]
+        except Exception as e:
+            logger.warning(f"Failed to query sysfs NUMA node for HIP GPU {device_id}: {e}")
+        return []
 
     try:
         import pynvml

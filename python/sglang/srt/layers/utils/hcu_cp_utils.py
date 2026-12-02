@@ -1,11 +1,14 @@
 """Legacy prefill CP helpers retained for HIP, NPU, and MUSA callers."""
 
+import logging
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import List
 
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -391,6 +394,109 @@ def cp_all_gather_rerange_finish(handle):
     return _interleave_cp_output(output_tensor, cp_size)
 
 
+
+_HCU_IPC_CP_WORKSPACE = None
+_HCU_IPC_CP_FAILED = False
+
+
+class _HcuIpcCpWorkspace:
+    """Static ping-pong HIP-IPC workspace for single-node 8-rank CP AllGather+Interleave."""
+
+    def __init__(self, cp_group, slot_bytes: int):
+        import torch.distributed as dist
+        from megamoe import _C
+        from megamoe.dcu_megamoe_opt import w4a8_ext
+
+        self._ext = w4a8_ext
+        self.cp_group = cp_group
+        self.cp_size = cp_group.world_size
+        self.cp_rank = cp_group.rank_in_group
+        self.slot_bytes = slot_bytes
+        self.seq_id = 0
+
+        self.buf_tensor, buf_ptr, buf_handle = _C.allocate_hip_ipc_buffer(2 * slot_bytes)
+        handles = [None] * self.cp_size
+        dist.all_gather_object(handles, buf_handle, group=cp_group.cpu_group)
+        peer_ptrs = _C.open_hip_ipc_handles(handles, self.cp_rank)
+        peer_ptrs[self.cp_rank] = buf_ptr
+
+        sig_bytes = 256
+        sig_ptr, sig_handle = _C.allocate_hip_ipc_signal_buffer(sig_bytes)
+        w4a8_ext.ipc_zero_ptr(sig_ptr, sig_bytes)
+        sig_handles = [None] * self.cp_size
+        dist.all_gather_object(sig_handles, sig_handle, group=cp_group.cpu_group)
+        sig_ptrs = _C.open_hip_ipc_handles(sig_handles, self.cp_rank)
+        sig_ptrs[self.cp_rank] = sig_ptr
+
+        torch.cuda.synchronize()
+        dist.barrier(group=cp_group.cpu_group)
+
+        dev = self.buf_tensor.device
+        self._peer_ptrs_raw = peer_ptrs
+        self._sig_ptrs_raw = sig_ptrs
+        self._sig_ptr_local = sig_ptr
+        self.peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
+        self.sig_ptrs = torch.tensor(sig_ptrs, dtype=torch.int64, device=dev)
+
+    def all_gather(self, input_tensor: torch.Tensor, *, interleave: bool) -> torch.Tensor:
+        out = input_tensor.new_empty(
+            (input_tensor.shape[0] * self.cp_size, *input_tensor.shape[1:])
+        )
+        if input_tensor.shape[0] == 0:
+            return out
+        self.seq_id += 1
+        self._ext.ipc_cp_all_gather(
+            input_tensor.contiguous(),
+            out,
+            self.peer_ptrs,
+            self.sig_ptrs,
+            self.slot_bytes,
+            self.cp_rank,
+            self.cp_size,
+            self.seq_id,
+            interleave,
+        )
+        return out
+
+
+def try_hcu_ipc_cp_all_gather(
+    input_tensor: torch.Tensor, cp_size: int, *, interleave: bool
+):
+    global _HCU_IPC_CP_WORKSPACE, _HCU_IPC_CP_FAILED
+    import os
+
+    if (
+        _HCU_IPC_CP_FAILED
+        or cp_size != 8
+        or os.getenv("SGLANG_HCU_IPC_CP_COMM", "0") != "1"
+        or not input_tensor.is_cuda
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    rows = input_tensor.shape[0]
+    if rows == 0:
+        return input_tensor.new_empty((0, *input_tensor.shape[1:]))
+    nbytes = input_tensor.nbytes
+    row_bytes = nbytes // rows
+    slot_bytes = int(os.getenv("SGLANG_HCU_IPC_CP_SLOT_MB", "24")) * 1024 * 1024
+    if nbytes > slot_bytes or (row_bytes % 4 != 0):
+        return None
+    if _HCU_IPC_CP_WORKSPACE is None:
+        try:
+            cp_group = get_parallel().attn_cp_group
+            if cp_group.world_size != 8:
+                _HCU_IPC_CP_FAILED = True
+                return None
+            _HCU_IPC_CP_WORKSPACE = _HcuIpcCpWorkspace(cp_group, slot_bytes)
+        except Exception as exc:
+            logger.warning("HCU IPC CP workspace init failed, falling back to NCCL: %s", exc)
+            _HCU_IPC_CP_FAILED = True
+            return None
+    if nbytes > _HCU_IPC_CP_WORKSPACE.slot_bytes:
+        return None
+    return _HCU_IPC_CP_WORKSPACE.all_gather(input_tensor, interleave=interleave)
+
+
 def cp_all_gather_rerange_output(
     input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False
 ):
@@ -445,6 +551,13 @@ def cp_all_gather_rerange_output(
                 return _gather_interleaved_tensor_chunked(
                     input_tensor, cp_size, rows, rows, rows * cp_size
                 )
+        ipc_out = try_hcu_ipc_cp_all_gather(
+            input_tensor, cp_size, interleave=(gather_index is None)
+        )
+        if ipc_out is not None:
+            if gather_index is not None:
+                return ipc_out[gather_index]
+            return ipc_out
         with use_symmetric_memory(
             get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
         ):

@@ -2899,13 +2899,130 @@ def hc_mix_stats_sinkhorn_deepgemm(
 # DeepGEMM provides the fused Mega mHC kernel.
 # https://github.com/deepseek-ai/DeepGEMM
 @functools.lru_cache(maxsize=1)
+class _MegaMhcGfx936Backend:
+    def __init__(self, ext, fallback):
+        self._ext = ext
+        self._fallback = fallback
+
+    def mega_mhc_prepare_fn(self, fn):
+        if fn.dim() == 2 and fn.shape == (24, 20480):
+            return self._ext.mhc_prepare_fn_gfx936(fn.contiguous())
+        return self._fallback.mega_mhc_prepare_fn(fn)
+
+    def mega_mhc(
+        self,
+        *,
+        x,
+        residual,
+        shifted_prev_mix,
+        post_mix,
+        comb_res_mix,
+        fn,
+        mix_scales,
+        mix_bases,
+        hc_mult,
+        hc_norm_eps,
+        hc_pre_eps,
+        hc_post_scale,
+        sinkhorn_eps,
+        num_sinkhorn_iters,
+        rmsnorm_weight,
+        rmsnorm_eps,
+        rmsnorm_scale,
+        new_residual,
+        new_prev_mix,
+        new_post_mix,
+        new_comb_res_mix,
+        y_bf16,
+        fn_packed,
+    ):
+        if (
+            hc_mult == 4
+            and x.shape[1] == 5120
+            and fn_packed is not None
+            and fn_packed.dtype == torch.int64
+            and fn_packed.numel() == 327680
+        ):
+            self._ext.mega_mhc_gfx936(
+                x.contiguous(),
+                residual.contiguous(),
+                shifted_prev_mix.contiguous(),
+                post_mix.contiguous(),
+                comb_res_mix.contiguous(),
+                fn_packed,
+                mix_scales.contiguous(),
+                mix_bases.contiguous(),
+                rmsnorm_weight.contiguous(),
+                new_residual,
+                y_bf16,
+                new_prev_mix,
+                new_post_mix,
+                new_comb_res_mix,
+                float(hc_norm_eps),
+                float(hc_pre_eps),
+                float(hc_post_scale),
+                float(sinkhorn_eps),
+                int(num_sinkhorn_iters),
+                float(rmsnorm_eps),
+                float(rmsnorm_scale),
+            )
+            return
+        self._fallback.mega_mhc(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=shifted_prev_mix,
+            post_mix=post_mix,
+            comb_res_mix=comb_res_mix,
+            fn=fn,
+            mix_scales=mix_scales,
+            mix_bases=mix_bases,
+            hc_mult=hc_mult,
+            hc_norm_eps=hc_norm_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_post_scale=hc_post_scale,
+            sinkhorn_eps=sinkhorn_eps,
+            num_sinkhorn_iters=num_sinkhorn_iters,
+            rmsnorm_weight=rmsnorm_weight,
+            rmsnorm_eps=rmsnorm_eps,
+            rmsnorm_scale=rmsnorm_scale,
+            new_residual=new_residual,
+            new_prev_mix=new_prev_mix,
+            new_post_mix=new_post_mix,
+            new_comb_res_mix=new_comb_res_mix,
+            y_bf16=y_bf16,
+            fn_packed=fn_packed,
+        )
+
+
+_HCU_MEGA_MHC_BACKEND_CACHE = None
+
+
 def hcu_mega_mhc_backend():
+    global _HCU_MEGA_MHC_BACKEND_CACHE
+    if _HCU_MEGA_MHC_BACKEND_CACHE is not None:
+        return _HCU_MEGA_MHC_BACKEND_CACHE
     try:
+        import os
         import deepgemm
 
         if callable(getattr(deepgemm, "mega_mhc", None)) and callable(
             getattr(deepgemm, "mega_mhc_prepare_fn", None)
         ):
+            if os.environ.get("SGLANG_HCU_MEGA_MHC_GFX936", "0") == "1":
+                try:
+                    from megamoe.dcu_megamoe_opt import w4a8_ext
+
+                    if callable(getattr(w4a8_ext, "mega_mhc_gfx936", None)) and callable(
+                        getattr(w4a8_ext, "mhc_prepare_fn_gfx936", None)
+                    ):
+                        os.environ.setdefault("MHC_GFX936_MODE", "1")
+                        _HCU_MEGA_MHC_BACKEND_CACHE = _MegaMhcGfx936Backend(
+                            w4a8_ext, deepgemm
+                        )
+                        return _HCU_MEGA_MHC_BACKEND_CACHE
+                except Exception as exc:
+                    logger.warning("mega_mhc_gfx936 unavailable, falling back: %s", exc)
+            _HCU_MEGA_MHC_BACKEND_CACHE = deepgemm
             return deepgemm
         reason = "missing mega_mhc or mega_mhc_prepare_fn"
     except (ImportError, OSError) as exc:
