@@ -40,7 +40,7 @@ def can_project_cp_context(f):
         f.enabled and f.hip and f.gfx936 and f.prefill and f.pure_extend
         and f.full_capture and f.pp_size == 1 and f.cp_size == 8
         and not (f.cp_v2 or f.tbo or f.capturing or f.tail or f.gather_index)
-        and f.round_robin and f.local_rows in (2048, 3072, 3840)
+        and f.round_robin and 256 <= f.local_rows <= 4096
         and f.features == f.expected_features == 3 and f.hidden == 5120
         and f.feature_width == f.features * f.hidden and f.bf16
         and not f.return_logprob

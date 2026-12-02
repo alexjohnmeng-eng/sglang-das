@@ -125,6 +125,24 @@ def _topk_ids_logical_to_physical_static(
     return physical_topk_ids
 
 
+_W4A8_MAP_FN = None
+_W4A8_MAP_TRIED = False
+
+
+def _get_w4a8_map_fn():
+    global _W4A8_MAP_FN, _W4A8_MAP_TRIED
+    if not _W4A8_MAP_TRIED:
+        _W4A8_MAP_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_FUSED_EPLB_DISPATCH", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _W4A8_MAP_FN = getattr(w4a8_ext, "map_logical_to_physical_dynamic", None)
+            except Exception:
+                _W4A8_MAP_FN = None
+    return _W4A8_MAP_FN
+
+
 def _topk_ids_logical_to_physical_dynamic(
     topk_ids: torch.Tensor, info: Optional[ExpertLocationDispatchInfo]
 ) -> torch.Tensor:
@@ -139,6 +157,15 @@ def _topk_ids_logical_to_physical_dynamic(
     Row indexing leaves replicas unused for a single-row batch, where there is no
     imbalance to fix anyway.
     """
+    map_fn = _get_w4a8_map_fn() if topk_ids.is_cuda else None
+    if map_fn is not None:
+        return map_fn(
+            topk_ids,
+            info.partial_logical_to_all_physical_map,
+            info.partial_logical_to_all_physical_map_num_valid,
+            info.source_rank,
+            info.rank_invariant,
+        )
     topk_ids_original_shape = topk_ids.shape
     original_dtype = topk_ids.dtype
     device = topk_ids.device

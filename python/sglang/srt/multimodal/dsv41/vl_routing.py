@@ -18,6 +18,37 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend, has_per_rank_fused_
 from sglang.srt.utils import is_cuda, is_hcu
 
 
+_VL_BIAS_FN = None
+_VL_BIAS_TRIED = False
+_VL_BIAS_SCRATCH = {}
+
+
+def _select_vl_bias_hcu(input_ids, image_token_id, bias_text, bias_vl):
+    global _VL_BIAS_FN, _VL_BIAS_TRIED
+    if not _VL_BIAS_TRIED:
+        _VL_BIAS_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_FUSED_VL_BIAS", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _VL_BIAS_FN = getattr(w4a8_ext, "select_vl_bias_384", None)
+            except Exception:
+                _VL_BIAS_FN = None
+    if _VL_BIAS_FN is not None and bias_text.shape == (384,) and input_ids.ndim == 1 and input_ids.is_contiguous():
+        dev = bias_text.device
+        buf = _VL_BIAS_SCRATCH.get(dev)
+        n = input_ids.shape[0]
+        if buf is None or buf.shape[0] < n:
+            buf = torch.empty((max(n, 4096), 384), dtype=torch.float32, device=dev)
+            _VL_BIAS_SCRATCH[dev] = buf
+        return _VL_BIAS_FN(input_ids, int(image_token_id), bias_text, bias_vl, buf)
+    return torch.where(
+        (input_ids == image_token_id)[:, None],
+        bias_vl,
+        bias_text,
+    ).contiguous()
+
+
 def _scale_fused_shared_weights(weights, num_fused_shared_experts, scaling_factor):
     # Standard EP replicates the fused shared expert on every rank and all-reduces,
     # so the shared columns carry a 1/ep_size factor.
@@ -121,14 +152,12 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
         if input_ids is None:
             bias = moe.gate.e_score_correction_bias
         else:
-            # Expand to [num_tokens, num_experts]; image tokens take the VL
-            # bias, text tokens take the routed bias. .contiguous() is required
-            # by the kernel's vectorized aligned load.
-            bias = torch.where(
-                (input_ids == moe.config.image_token_id)[:, None],
-                moe.gate.e_score_correction_bias_vl,
+            bias = _select_vl_bias_hcu(
+                input_ids,
+                moe.config.image_token_id,
                 moe.gate.e_score_correction_bias,
-            ).contiguous()
+                moe.gate.e_score_correction_bias_vl,
+            )
         weights, indices = torch.ops.sglang.moe_fused_gate_sqrtsoftplus_v41_hcu(
             logits,
             bias,
