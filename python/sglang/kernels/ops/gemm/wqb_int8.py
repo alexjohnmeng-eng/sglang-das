@@ -76,8 +76,15 @@ def wqb_int8(a, b, scale_a, scale_b):
         if torch.cuda.is_current_stream_capturing():
             raise NotImplementedError("WQB experiment requires eager prefill")
         out = torch.empty((a.shape[0], 32768), device=a.device, dtype=torch.bfloat16)
-        _scaled_wqb[(triton.cdiv(a.shape[0], 128) * 256,)](
-            a, b, scale_a, scale_b, out, a.shape[0],
-            num_warps=4, num_stages=2, enable_fp_fusion=False,
-        )
+        m = a.shape[0]
+        if m >= 1536:
+            _scaled_wqb[(triton.cdiv(m, 128) * 128,)](
+                a, b, scale_a, scale_b, out, m,
+                BN=256, num_warps=8, num_stages=1, enable_fp_fusion=False,
+            )
+        else:
+            _scaled_wqb[(triton.cdiv(m, 128) * 256,)](
+                a, b, scale_a, scale_b, out, m,
+                num_warps=4, num_stages=2, enable_fp_fusion=False,
+            )
     return out

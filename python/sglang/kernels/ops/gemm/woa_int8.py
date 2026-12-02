@@ -80,9 +80,15 @@ def woa_int8(x, weight, weight_scale):
                 x[start:start + rows], q, xs, None, stride_x=k, stride_xq=pitch,
                 N=k, CAL_SUM=False, BLOCK=4096, IS_HIP=quant._is_hip,
                 num_warps=8, num_stages=1)
-            _woa[(triton.cdiv(rows, 128) * 8, g)](
-                q, weight, xs, weight_scale, output[start:start + rows],
-                rows, pitch, g, n, k, 128, 128, 128,
-                num_warps=4, num_stages=2, enable_fp_fusion=False)
+            if rows > 256:
+                _woa[(triton.cdiv(rows, 128) * 4, g)](
+                    q, weight, xs, weight_scale, output[start:start + rows],
+                    rows, pitch, g, n, k, 128, 256, 128,
+                    num_warps=8, num_stages=1, enable_fp_fusion=False)
+            else:
+                _woa[(triton.cdiv(rows, 128) * 8, g)](
+                    q, weight, xs, weight_scale, output[start:start + rows],
+                    rows, pitch, g, n, k, 128, 128, 128,
+                    num_warps=4, num_stages=2, enable_fp_fusion=False)
             del q, xs
         return output
