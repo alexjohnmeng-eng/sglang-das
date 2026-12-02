@@ -22,7 +22,7 @@ def can_use_wqb_int8(a, b, scale_a, scale_b, out_dtype, bias=None):
     return (
         bias is None and out_dtype is torch.bfloat16
         and a.is_cuda and a.ndim == 2 and a.dtype is torch.int8
-        and a.shape[0] in (2048, 3072, 3840) and a.shape[1] == 1280
+        and 256 <= a.shape[0] <= 4096 and a.shape[1] == 1280
         and a.is_contiguous() and a.data_ptr() % 16 == 0
         and b.ndim == 2 and b.shape == (1280, 32768)
         and b.dtype is torch.int8 and b.device == a.device
@@ -37,7 +37,7 @@ def can_use_wqb_int8(a, b, scale_a, scale_b, out_dtype, bias=None):
 
 
 @triton.jit
-def _scaled_wqb(Q, W, SA, SB, Y, M: tl.constexpr,
+def _scaled_wqb(Q, W, SA, SB, Y, M,
                 N: tl.constexpr = 32768, K: tl.constexpr = 1280,
                 BM: tl.constexpr = 128, BN: tl.constexpr = 128,
                 BK: tl.constexpr = 128, GROUP: tl.constexpr = 8):

@@ -4029,26 +4029,57 @@ class DeepseekV4AttnBackend(
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
             keep = getattr(forward_batch, "encoder_swa_compress_rows", None)
             out_loc_rows = None
-            if _is_hcu and keep is not None:
-                if tail is None:
-                    # A folded hit must read cached compressed/indexer keys for
-                    # replay rows. Only new rows may update those persistent pools.
-                    x_global = x_global.index_select(0, keep)
+            projected = None
+            if (
+                _is_hcu
+                and tail is None
+                and os.environ.get("SGLANG_HCU_OPT_DSV41_CP_LOCAL_COMPRESSOR", "1")
+                == "1"
+                and (layer.compress_ratio == 1 or layer.compressor.use_fused_gate)
+            ):
+                if layer.compress_ratio == 1:
+                    proj_local = layer.compressor.wkv(x)
+                else:
+                    proj_local = layer.compressor.project_fused(x)
+                proj_global = cp_materialize_global_token_order(
+                    proj_local.contiguous(), forward_batch, torch.cuda.current_stream()
+                )[:total]
+                if keep is not None:
+                    proj_global = proj_global.index_select(0, keep)
                     req_global = req_global.index_select(0, keep)
                     pos_global = pos_global.index_select(0, keep)
                     out_loc_rows = keep
-                elif keep.numel() < x_global.shape[0]:
-                    raise RuntimeError("HCU folded decoder tail contains replay rows")
+                if layer.compress_ratio == 1:
+                    projected = (proj_global, None)
+                else:
+                    head_dim = proj_global.shape[-1] // 2
+                    projected = (
+                        proj_global[..., :head_dim],
+                        proj_global[..., head_dim:],
+                    )
+                x_global = proj_global
+            else:
+                x_global = cp_materialize_global_token_order(
+                    x.contiguous(), forward_batch, torch.cuda.current_stream()
+                )[:total]
+                if _is_hcu and keep is not None:
+                    if tail is None:
+                        # A folded hit must read cached compressed/indexer keys for
+                        # replay rows. Only new rows may update those persistent pools.
+                        x_global = x_global.index_select(0, keep)
+                        req_global = req_global.index_select(0, keep)
+                        pos_global = pos_global.index_select(0, keep)
+                        out_loc_rows = keep
+                    elif keep.numel() < x_global.shape[0]:
+                        raise RuntimeError("HCU folded decoder tail contains replay rows")
             self._low_ratio_compress_torch(
                 layer,
                 x_global,
                 req_global,
                 pos_global,
+                projected=projected,
                 out_loc_rows=out_loc_rows,
                 fuse_index_store=(x_global.is_cuda and _supports_index_k_rope_pack()),
                 fuse_rope_fq_store=True,

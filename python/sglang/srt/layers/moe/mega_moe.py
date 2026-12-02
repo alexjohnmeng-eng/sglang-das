@@ -1098,26 +1098,29 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
     experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
     metadata = get_global_expert_location_metadata()
     if metadata is not None:
-        logical_experts = metadata.num_logical_experts
-        if logical_experts % 8:
-            raise ValueError(
-                "W4A8 MegaMoE canonical reduction requires logical experts divisible by EP8"
-            )
-        groups = (
-            (
-                metadata.physical_to_logical_map[experts.layer_id]
-                // (logical_experts // 8)
-            )
-            .to(torch.int32)
-            .contiguous()
-        )
-        physical_groups = torch.arange(
-            groups.numel(), device=groups.device, dtype=torch.int32
-        ) // (groups.numel() // 8)
-        # Resolve the identity case once at load time so the runtime may
-        # reduce locally before sending a single BF16 partial to each peer.
-        if torch.equal(groups, physical_groups):
+        if os.environ.get("SGLANG_HCU_W4A8_EPLB_RANK_PARTIALS", "0") == "1":
             groups = None
+        else:
+            logical_experts = metadata.num_logical_experts
+            if logical_experts % 8:
+                raise ValueError(
+                    "W4A8 MegaMoE canonical reduction requires logical experts divisible by EP8"
+                )
+            groups = (
+                (
+                    metadata.physical_to_logical_map[experts.layer_id]
+                    // (logical_experts // 8)
+                )
+                .to(torch.int32)
+                .contiguous()
+            )
+            physical_groups = torch.arange(
+                groups.numel(), device=groups.device, dtype=torch.int32
+            ) // (groups.numel() // 8)
+            # Resolve the identity case once at load time so the runtime may
+            # reduce locally before sending a single BF16 partial to each peer.
+            if torch.equal(groups, physical_groups):
+                groups = None
         experts.register_buffer("mega_w4a8_combine_groups", groups, persistent=False)
     experts._mega_moe_hcu_runtime = "megamoe"
     experts._mega_moe_hcu_w4a8_weights = True

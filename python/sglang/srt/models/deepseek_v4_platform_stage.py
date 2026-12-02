@@ -148,9 +148,10 @@ class NonCudaDecoderMixin:
             assert self.attn_hc is not None
             residual = state.residual
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
-            mhc.fork_stats_stream(stats_stream)
-            x = mhc.combine(self.attn_hc, state, quantized)
             precomputed = state.stats
+            if precomputed is None:
+                mhc.fork_stats_stream(stats_stream)
+            x = mhc.combine(self.attn_hc, state, quantized)
             state.release()
             del state
             world_size = self.self_attn.attn_tp_size
@@ -205,6 +206,7 @@ class NonCudaDecoderMixin:
                 next=self.next_boundary,
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
+                mode=forward_batch.forward_mode,
             )
 
         return run_ffn_hc(run_attn_hc(state))

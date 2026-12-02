@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -3390,10 +3391,16 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         )
         if self.hc_pre_from_prev_sublayer:
             previous_packed = self.ffn_hc.fn_packed
+            previous_attn_packed = self.attn_hc.fn_packed
             self._init_hyper_connections()
             if _is_hcu:
                 packed = mhc.prepare_hcu_mega_weight(self.ffn_hc, previous_packed)
                 self.ffn_hc = self.ffn_hc._replace(fn_packed=packed)
+                if os.environ.get("SGLANG_HCU_MEGA_MHC_MOE_POST", "0") == "1":
+                    attn_packed = mhc.prepare_hcu_mega_weight(
+                        self.attn_hc, previous_attn_packed
+                    )
+                    self.attn_hc = self.attn_hc._replace(fn_packed=attn_packed)
         # The fuse gates and boundaries snapshot load-time facts; weight updates
         # re-run this, so drop them and re-resolve on the next forward.
         self.__dict__.pop("_can_fuse_attn_mhc", None)
@@ -4551,33 +4558,92 @@ class DeepseekV4Model(nn.Module):
         local_dspark_aux_hidden_states: List[torch.Tensor] = []
         deferred_mhc_input = None
         mhc_cp_split_done = False
+        dspark_layers_to_capture = getattr(
+            forward_batch, "pd_hidden_capture_layer_ids", None
+        )
+        if dspark_layers_to_capture is None:
+            dspark_layers_to_capture = self.dspark_layers_to_capture
+        capture_dspark = (
+            dspark_layers_to_capture is not None
+            and not forward_batch.encoder_swa_replay
+        )
+        run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
         if self.pp_group.is_first_rank:
-            if input_embeds is None:
-                hidden_states = self.embed_tokens(input_ids)
-            else:
-                hidden_states = input_embeds
-            if (
-                _FUSE_MHC_REPEAT_CP_SPLIT
+            cp_size = get_parallel().attn_cp_size
+            use_cp_embed_rs = (
+                os.environ.get("SGLANG_HCU_OPT_DSV41_CP_EMBED_RS", "1") == "1"
                 and _is_hcu
+                and input_embeds is None
                 and use_prefill_cp
                 and not cp_v2_active
+                and not run_tbo
                 and is_dsa_prefill_cp_round_robin_split()
                 and forward_batch.forward_mode.is_extend_without_speculative()
-                and _can_defer_mhc_repeat_cp_split(
-                    hidden_states,
-                    forward_batch,
-                    self.hc_mult,
-                    get_parallel().attn_cp_size,
-                    get_parallel().attn_cp_rank,
+                and get_parallel().attn_dp_size == 1
+                and not get_moe_a2a_backend().is_none()
+                and cp_size > 1
+                and get_parallel().tp_size == cp_size
+                and getattr(self.embed_tokens, "tp_size", 1) == cp_size
+                and get_parallel().tp_group.rank_in_group == get_parallel().attn_cp_rank
+                and not getattr(self.embed_tokens, "use_attn_tp_group", False)
+                and hasattr(self.embed_tokens, "_embed_local_shard")
+                and input_ids.ndim == 1
+                and input_ids.shape[0] > 0
+                and input_ids.shape[0] % cp_size == 0
+                and all(
+                    tensor is not None
+                    and tensor.ndim > 0
+                    and tensor.shape[0] == input_ids.shape[0]
+                    for tensor in (
+                        getattr(forward_batch, "positions", None),
+                        getattr(forward_batch, "out_cache_loc", None),
+                    )
                 )
-            ):
-                # The intervening DP gather consumes input_ids, not hidden
-                # states. Defer until run_tbo decides whether full rows are needed.
-                deferred_mhc_input = hidden_states
-            else:
+            )
+            if use_cp_embed_rs:
                 from sglang.kernels.ops.layernorm.mhc import hc_broadcast
+                if not get_attn_tp_context().input_scattered:
+                    reordered_ids = (
+                        input_ids.view(-1, cp_size).t().contiguous().view(-1)
+                    )
+                    partial = self.embed_tokens._embed_local_shard(reordered_ids)
+                    local_hidden = torch.empty(
+                        (input_ids.shape[0] // cp_size, partial.shape[-1]),
+                        dtype=partial.dtype,
+                        device=partial.device,
+                    )
+                    get_parallel().tp_group.reduce_scatter_tensor(local_hidden, partial)
+                    hidden_states = hc_broadcast(local_hidden, self.hc_mult)
+                    mhc_cp_split_done = True
+                else:
+                    use_cp_embed_rs = False
+            if not use_cp_embed_rs:
+                if input_embeds is None:
+                    hidden_states = self.embed_tokens(input_ids)
+                else:
+                    hidden_states = input_embeds
+                if (
+                    _FUSE_MHC_REPEAT_CP_SPLIT
+                    and _is_hcu
+                    and use_prefill_cp
+                    and not cp_v2_active
+                    and is_dsa_prefill_cp_round_robin_split()
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and _can_defer_mhc_repeat_cp_split(
+                        hidden_states,
+                        forward_batch,
+                        self.hc_mult,
+                        cp_size,
+                        get_parallel().attn_cp_rank,
+                    )
+                ):
+                    # The intervening DP gather consumes input_ids, not hidden
+                    # states. Defer until run_tbo decides whether full rows are needed.
+                    deferred_mhc_input = hidden_states
+                else:
+                    from sglang.kernels.ops.layernorm.mhc import hc_broadcast
 
-                hidden_states = hc_broadcast(hidden_states, self.hc_mult)
+                    hidden_states = hc_broadcast(hidden_states, self.hc_mult)
         else:
             assert pp_proxy_tensors is not None
             hidden_states = pp_proxy_tensors["hidden_states"]
@@ -4621,17 +4687,6 @@ class DeepseekV4Model(nn.Module):
             ):
                 forward_batch.positions = positions
 
-        # PD disaggregation drives the capture set per batch; fall back to the
-        # model-level set for the non-disaggregated path.
-        dspark_layers_to_capture = getattr(
-            forward_batch, "pd_hidden_capture_layer_ids", None
-        )
-        if dspark_layers_to_capture is None:
-            dspark_layers_to_capture = self.dspark_layers_to_capture
-        capture_dspark = (
-            dspark_layers_to_capture is not None
-            and not forward_batch.encoder_swa_replay
-        )
         # Under CP-v2 the body returns rank-local hidden/aux rows; the CP runner
         # gathers them and finishes through DeepseekV4ForCausalLM.logits_from_body_output.
         use_packed_pd_aux = capture_dspark and self.pp_group.world_size == 1
@@ -4640,10 +4695,6 @@ class DeepseekV4Model(nn.Module):
             if use_packed_pd_aux
             else list(incoming_pd_aux_hidden_states)
         )
-        # DSpark aux capture needs the per-layer eager loop (TBO's overlapped
-        # execution cannot expose per-layer completed hidden states), so skip
-        # TBO when capturing -- a perf-only downgrade, not a correctness one.
-        run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
         if deferred_mhc_input is not None:
             if not run_tbo:
                 hidden_states = _repeat_mhc_input_on_cp_rank(

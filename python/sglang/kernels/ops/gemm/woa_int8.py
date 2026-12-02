@@ -12,7 +12,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _woa(Q, W, XS, WS, Y, M: tl.constexpr, PITCH: tl.constexpr,
+def _woa(Q, W, XS, WS, Y, M, PITCH: tl.constexpr,
          G: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
          BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     group = tl.program_id(1)
@@ -48,7 +48,7 @@ def _gfx936(device):
 def can_use_woa_int8(x, weight, weight_scale, groups, rank, output_dtype=None):
     return (
         x.is_cuda and x.ndim == 3 and x.dtype is torch.bfloat16
-        and x.shape[0] in (2048, 3072, 3840) and x.shape[1:] == (8, 4096)
+        and 256 <= x.shape[0] <= 4096 and x.shape[1:] == (8, 4096)
         and groups == 8 and rank == 1024 and x.is_contiguous()
         and output_dtype in (None, torch.bfloat16) and x.data_ptr() % 16 == 0
         and weight.device == x.device and weight.dtype is torch.int8
