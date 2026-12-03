@@ -357,6 +357,11 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  if x.dtype not in (torch.bfloat16,torch.float16,torch.float32) or dt not in (torch.bfloat16,torch.float16,torch.float32):raise ValueError('Floating activations/output required')
  # Bound the quantized-input and INT32 accumulator scratch for large prefill.
  # Quantization reduces across K only; partitioning M keeps all arithmetic intact.
+ if (os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1'
+     and role=='wo_a' and not torch.cuda.is_current_stream_capturing()
+     and x.dtype is torch.bfloat16 and dt is torch.bfloat16 and 0<=m<=4096):
+  from sglang.kernels.ops.gemm.woa_int8 import woa_marlin_asm
+  return woa_marlin_asm(x,w,s)
  m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
  # Opt in only for measured eager CP8 wo_a shapes; keep the original quantizer.
  if (os.environ.get('SGLANG_DSV41_WOA_INT8_FUSED','0')=='1'
