@@ -22,6 +22,8 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import os
+
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import msgspec
@@ -357,6 +359,33 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.eps,
             )
         return pre, post, comb
+    if (
+        _is_hcu
+        and os.environ.get("SGLANG_HCU_MEGA_MHC_STATS_GFX936", "0") == "1"
+        and x_flat.is_cuda
+        and x_flat.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and x_flat.shape[0] >= 256
+        and x_flat.shape[1] == 20480
+        and cfg.mult == 4
+        and hc.fn_packed is not None
+        and hc.fn_packed.dtype == torch.int64
+        and hc.fn_packed.numel() == 327680
+        and not is_batch_invariant_mode_enabled()
+    ):
+        from sglang.kernels.ops.layernorm.mhc import hcu_mhc_mix_stats_gfx936
+
+        res = hcu_mhc_mix_stats_gfx936(
+            x_flat,
+            hc.fn_packed,
+            hc.scale,
+            hc.base,
+            cfg.rms_eps,
+            cfg.eps,
+            cfg.sinkhorn_iters,
+        )
+        if res is not None:
+            return res
     if (
         _use_hcu_hc_mix_stats
         and x_flat.dtype == torch.bfloat16

@@ -389,6 +389,26 @@ def prewarm_auto_bf16_fp32() -> None:
         logger.warning("Disabling SGL BF16 FP32 GEMM after prewarm failure")
 
 
+def linear_bf16_hcu(x: torch.Tensor, y: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return BF16 GEMM output directly on HCU when linear_bf16_fp32 would
+    compute in BF16 and immediately cast to FP32. Returns None if the active
+    backend does not produce an exact BF16-rounded result."""
+    if not (
+        _is_hcu
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and y.dtype == torch.bfloat16
+    ):
+        return None
+    if _linear_bf16_fp32_algo == "cublas" and not _use_aiter:
+        return torch.mm(x, y.t(), out_dtype=x.dtype)
+    if _linear_bf16_fp32_algo == "aiter" or _use_aiter:
+        tgemm = _get_aiter_tgemm()
+        if tgemm is not None:
+            return tgemm.mm(x, y, otype=x.dtype)
+    return None
+
+
 def linear_bf16_fp32(
     x: torch.Tensor,
     y: torch.Tensor,

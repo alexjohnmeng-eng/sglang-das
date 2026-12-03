@@ -17,7 +17,7 @@ from sglang.kernels.ops.attention.dsv4.torch_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
-from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32, linear_bf16_hcu
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_gemv_split_k_max_tokens
 from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -207,6 +207,10 @@ class DeepseekV41Compressor(nn.Module):
     def project_fused(self, x: torch.Tensor) -> torch.Tensor:
         """`[n, 2D]` fp32, `| kv | score |`."""
         return linear_bf16_fp32(x, self.wkv_gate.weight)
+
+    def project_fused_bf16(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """`[n, 2D]` bf16 on HCU when linear_bf16_fp32 computes BF16 GEMM, else None."""
+        return linear_bf16_hcu(x, self.wkv_gate.weight)
 
     def finish(self, kv: torch.Tensor) -> torch.Tensor:
         return self.norm(kv.to(torch.bfloat16))

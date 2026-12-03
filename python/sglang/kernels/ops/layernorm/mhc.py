@@ -3031,6 +3031,43 @@ def hcu_mega_mhc_backend():
     return None
 
 
+def hcu_mhc_mix_stats_gfx936(
+    x_flat: torch.Tensor,
+    fn_packed: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+):
+    backend = hcu_mega_mhc_backend()
+    if backend is None or not hasattr(backend, "_ext"):
+        return None
+    ext = backend._ext
+    fn_op = getattr(ext, "mega_mhc_stats_gfx936", None)
+    if fn_op is None:
+        return None
+    rows = x_flat.shape[0]
+    pre = torch.empty((rows, 4, 1), device=x_flat.device, dtype=torch.float32)
+    post = torch.empty((rows, 4, 1), device=x_flat.device, dtype=torch.float32)
+    comb = torch.empty((rows, 4, 4), device=x_flat.device, dtype=torch.float32)
+    fn_op(
+        x_flat,
+        fn_packed,
+        scale.contiguous(),
+        base.contiguous(),
+        pre,
+        post,
+        comb,
+        float(rms_eps),
+        float(hc_eps),
+        2.0,
+        float(hc_eps),
+        int(sinkhorn_iters),
+    )
+    return pre.squeeze(-1), post.squeeze(-1), comb
+
+
 def hcu_mhc_mega_boundary(
     x,
     residual,

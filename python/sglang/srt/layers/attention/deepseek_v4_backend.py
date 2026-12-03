@@ -4039,10 +4039,23 @@ class DeepseekV4AttnBackend(
                 == "1"
                 and (layer.compress_ratio == 1 or layer.compressor.use_fused_gate)
             ):
+                cast_proj_to_fp32 = False
                 if layer.compress_ratio == 1:
                     proj_local = layer.compressor.wkv(x)
                 else:
-                    proj_local = layer.compressor.project_fused(x)
+                    proj_bf16 = (
+                        layer.compressor.project_fused_bf16(x)
+                        if os.environ.get(
+                            "SGLANG_HCU_CP_COMPRESSOR_BF16_GATHER", "0"
+                        )
+                        == "1"
+                        else None
+                    )
+                    if proj_bf16 is not None:
+                        proj_local = proj_bf16
+                        cast_proj_to_fp32 = True
+                    else:
+                        proj_local = layer.compressor.project_fused(x)
                 proj_global = cp_materialize_global_token_order(
                     proj_local.contiguous(), forward_batch, torch.cuda.current_stream()
                 )[:total]
@@ -4051,6 +4064,8 @@ class DeepseekV4AttnBackend(
                     req_global = req_global.index_select(0, keep)
                     pos_global = pos_global.index_select(0, keep)
                     out_loc_rows = keep
+                if cast_proj_to_fp32:
+                    proj_global = proj_global.float()
                 if layer.compress_ratio == 1:
                     projected = (proj_global, None)
                 else:
