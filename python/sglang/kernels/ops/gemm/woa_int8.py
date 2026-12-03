@@ -156,9 +156,10 @@ def _get_woa_gm_fns():
             from megamoe.dcu_megamoe_opt import w4a8_ext
             fn_q = getattr(w4a8_ext, "woa_rope_quant_int8_d4096_gm", None)
             fn_t = getattr(w4a8_ext, "transpose_gm_to_mg_d1024", None)
-            _W4A8_WOA_GM_FNS = (fn_q, fn_t) if (fn_q is not None and fn_t is not None) else (None, None)
+            fn_tq = getattr(w4a8_ext, "transpose_gm_to_mg_quant_int8_d8192", None)
+            _W4A8_WOA_GM_FNS = (fn_q, fn_t, fn_tq) if (fn_q is not None and fn_t is not None) else (None, None, None)
         except Exception:
-            _W4A8_WOA_GM_FNS = (None, None)
+            _W4A8_WOA_GM_FNS = (None, None, None)
     return _W4A8_WOA_GM_FNS
 
 
@@ -228,7 +229,7 @@ def woa_marlin_asm(x, weight, weight_scale):
             m_ind,
             {"MODE": 1000},
         )
-        _, fn_t = _get_woa_gm_fns()
+        _, fn_t, _ = _get_woa_gm_fns()
         out_mg = torch.empty((m, 8, 1024), device=x.device, dtype=x.dtype)
         if fn_t is not None:
             fn_t(out_gm, out_mg)
@@ -236,9 +237,9 @@ def woa_marlin_asm(x, weight, weight_scale):
             out_mg.copy_(out_gm[:, :m, :].transpose(0, 1))
         return out_mg
 
-def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions):
+def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions, *, prequant_out: bool = False):
     if os.environ.get("SGLANG_DSV41_WOA_MARLIN_ASM", "0") == "1":
-        fn_q, fn_t = _get_woa_gm_fns()
+        fn_q, fn_t, fn_tq = _get_woa_gm_fns()
         if fn_q is not None and fn_t is not None:
             from lightop import gemmopt
             with torch.cuda.device(o.device):
@@ -262,6 +263,12 @@ def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions):
                     m_ind,
                     {"MODE": 1000},
                 )
+                if prequant_out and fn_tq is not None:
+                    from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+                    q_out = torch.empty((m, 8192), device=o.device, dtype=torch.int8)
+                    s_out = torch.empty((m, 1), device=o.device, dtype=torch.float32)
+                    fn_tq(out_gm, q_out, s_out)
+                    return Int8PerTokenInput(x=out_gm.view(-1, 8192)[:m], q=q_out, scale=s_out)
                 out_mg = torch.empty((m, 8, 1024), device=o.device, dtype=o.dtype)
                 fn_t(out_gm, out_mg)
                 return out_mg

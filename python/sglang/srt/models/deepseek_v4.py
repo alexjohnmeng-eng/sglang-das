@@ -33,6 +33,8 @@ from sglang.kernels.ops.attention.dsv4 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
 )
 from sglang.kernels.ops.attention.dsv4.wo_a import MAX_M as _FUSED_WO_A_MAX_TOKENS
+_HCU_WQB_OVERLAP_STREAMS: dict = {}
+_HCU_WQB_OVERLAP_EVENTS: dict = {}
 from sglang.kernels.ops.attention.dsv4.wo_a import fused_rope_wo_a_bf16
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
@@ -2241,6 +2243,9 @@ class MQALayer(MqaAttentionBase):
             and forward_batch.forward_mode.is_context_parallel_extend()
         )
         kv: Optional[torch.Tensor]
+        _hcu_overlap_wqb_ev_start = None
+        _hcu_overlap_wqb_ev_done = None
+        _hcu_overlap_wqb_stream = None
 
         from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
             is_unified_kv_fp8,
@@ -2462,10 +2467,38 @@ class MQALayer(MqaAttentionBase):
                 q_out.copy_(q)
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            _hcu_overlap_wqb_ev_start = None
+            _hcu_overlap_wqb_ev_done = None
+            _hcu_overlap_wqb_stream = None
+            _hcu_overlap_wqb = (
+                _is_hcu
+                and self.is_dsv41
+                and use_cp
+                and not unified
+                and not is_decode
+                and not get_is_capture_mode()
+                and os.environ.get("SGLANG_HCU_OVERLAP_WQB_CP", "0") == "1"
+                and os.environ.get("SGLANG_DSV41_WQB_INT8_FUSED", "0") == "1"
+                and 256 <= q_lora.shape[0] <= 4096
+            )
             if _is_hip and not _is_hcu:
                 q, q_lora, fuse_q_rope = _hip.compute_q_b(
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
                 )
+            elif _hcu_overlap_wqb:
+                fuse_q_rope = False
+                _dev = q_lora.device
+                _hcu_overlap_wqb_stream = _HCU_WQB_OVERLAP_STREAMS.get(_dev)
+                if _hcu_overlap_wqb_stream is None:
+                    _hcu_overlap_wqb_stream = torch.cuda.Stream(device=_dev)
+                    _HCU_WQB_OVERLAP_STREAMS[_dev] = _hcu_overlap_wqb_stream
+                _evs = _HCU_WQB_OVERLAP_EVENTS.get(_dev)
+                if _evs is None:
+                    _evs = (torch.cuda.Event(), torch.cuda.Event())
+                    _HCU_WQB_OVERLAP_EVENTS[_dev] = _evs
+                _hcu_overlap_wqb_ev_start, _hcu_overlap_wqb_ev_done = _evs
+                _hcu_overlap_wqb_ev_start.record(torch.cuda.current_stream())
+                q = None
             elif not overlap_layer_split_prefetch:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
                 fuse_q_rope = False
@@ -2536,6 +2569,21 @@ class MQALayer(MqaAttentionBase):
 
         del qkv_a
 
+        if _hcu_overlap_wqb_stream is not None:
+            _hcu_overlap_wqb_stream.wait_event(_hcu_overlap_wqb_ev_start)
+            if isinstance(q_for_wqb, torch.Tensor):
+                q_for_wqb.record_stream(_hcu_overlap_wqb_stream)
+            elif hasattr(q_for_wqb, "q"):
+                q_for_wqb.x.record_stream(_hcu_overlap_wqb_stream)
+                q_for_wqb.q.record_stream(_hcu_overlap_wqb_stream)
+                q_for_wqb.scale.record_stream(_hcu_overlap_wqb_stream)
+            positions.record_stream(_hcu_overlap_wqb_stream)
+            if q_out is not None:
+                q_out.record_stream(_hcu_overlap_wqb_stream)
+            with torch.cuda.stream(_hcu_overlap_wqb_stream):
+                q = self._compute_q_b(q_for_wqb, positions, q_out)
+            _hcu_overlap_wqb_ev_done.record(_hcu_overlap_wqb_stream)
+
         if self.compress_ratio in (1, 2) and (
             self.compressor is not None or self.indexer is not None
         ):
@@ -2605,7 +2653,14 @@ class MQALayer(MqaAttentionBase):
             pool = get_token_to_kv_pool()
             maybe_prefetch_cp_kv_swa(pool, self.layer_id, forward_batch)
             maybe_prefetch_cp_kv_extra(pool, self.layer_id, forward_batch)
-            q = self._compute_q_b(q_for_wqb, positions, q_out)
+            if _hcu_overlap_wqb_stream is None:
+                q = self._compute_q_b(q_for_wqb, positions, q_out)
+
+        if _hcu_overlap_wqb_ev_done is not None:
+            _cur_s = torch.cuda.current_stream()
+            _cur_s.wait_event(_hcu_overlap_wqb_ev_done)
+            if q is not None:
+                q.record_stream(_cur_s)
 
         return q, kv
 
@@ -3034,12 +3089,23 @@ class MQALayer(MqaAttentionBase):
                 o = o.view(o.shape[0], self.n_local_groups, -1)
 
             if fuse_hcu_rope_wo_a_int8:
+                _wo_b_prequant = False
+                if (
+                    os.environ.get("SGLANG_DSV41_WOA_PREQUANT_WOB", "1") == "1"
+                    and getattr(self.wo_b, "input_is_parallel", False)
+                ):
+                    _qm = getattr(self.wo_b, "quant_method", None)
+                    if _qm is not None:
+                        if not getattr(_qm, "supports_prequantized_input", False) and hasattr(_qm, "enable_prequantized_input"):
+                            _qm.enable_prequantized_input(self.wo_b)
+                        _wo_b_prequant = bool(getattr(_qm, "supports_prequantized_input", False))
                 o = woa_rope_int8(
                     o,
                     self.wo_a.weight,
                     self.wo_a.weight_scale,
                     self.freqs_cis,
                     positions,
+                    prequant_out=_wo_b_prequant,
                 )
             elif self.wo_a_int8:
                 o = channelwise_int8.grouped(
@@ -3164,10 +3230,18 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
-        o, _ = self.wo_b(
-            o.flatten(1) if isinstance(o, torch.Tensor) else o,
-            skip_all_reduce=defer_all_reduce,
-        )
+        from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+        if isinstance(o, Int8PerTokenInput):
+            o, _ = self.wo_b(
+                o.x,
+                skip_all_reduce=defer_all_reduce,
+                input_quant_args=(o.q, o.scale),
+            )
+        else:
+            o, _ = self.wo_b(
+                o.flatten(1) if isinstance(o, torch.Tensor) else o,
+                skip_all_reduce=defer_all_reduce,
+            )
         if defer_all_reduce:
             return mhc.AttnOutput(o)
         if self.attn_tp_size > 1 and self.attn_tp_size < get_parallel().tp_size:

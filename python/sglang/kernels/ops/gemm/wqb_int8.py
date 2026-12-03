@@ -80,7 +80,7 @@ def wqb_int8(a, b, scale_a, scale_b):
         if m >= 1536:
             _scaled_wqb[(triton.cdiv(m, 128) * 128,)](
                 a, b, scale_a, scale_b, out, m,
-                BN=256, num_warps=8, num_stages=1, enable_fp_fusion=False,
+                BN=256, num_warps=4, num_stages=1, enable_fp_fusion=False,
             )
         else:
             _scaled_wqb[(triton.cdiv(m, 128) * 256,)](

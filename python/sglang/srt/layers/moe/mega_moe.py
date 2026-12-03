@@ -687,20 +687,118 @@ def forward_mega_moe(
             pre_staged_w4a8_buf = None
             shared_pre_quant = None
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(
-        hidden_states, pre_quant_input=shared_pre_quant
-    )
-    fused_shared_out = (
-        shared_output
+    shared_scatter_mode = (
+        os.environ.get("SGLANG_HCU_W4A8_SHARED_SCATTER_OVERLAP", "0")
         if (
             fuse_w4a8_combine
-            and shared_output is not None
-            and shared_output.dtype == torch.bfloat16
-            and shared_output.is_contiguous()
-            and shared_output.shape == (num_tokens, moe.config.hidden_size)
+            and pre_staged_w4a8_buf is not None
+            and num_tokens > 0
+            and not fused_shared
+            and getattr(moe, "shared_experts", None) is not None
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend()
+            and not get_is_capture_mode()
         )
-        else None
+        else "0"
     )
+    launch_shared_hook = None
+    deferred_shared_out = None
+    if shared_scatter_mode in ("1", "2"):
+        shared_output = None
+        fused_shared_out = None
+        device = hidden_states.device
+        ov_stream = _W4A8_OVERLAP_STREAMS.get(device)
+        if ov_stream is None:
+            ov_stream = torch.cuda.Stream(device=device)
+            _W4A8_OVERLAP_STREAMS[device] = ov_stream
+
+        if shared_scatter_mode == "2":
+            # Launch shared_experts right after quant_int8_d5120 on ov_stream
+            # (overlaps gate + topk + pre_barrier + gather), wait before combine_routes.
+            main_stream0 = torch.cuda.current_stream()
+            ov_stream.wait_stream(main_stream0)
+            hidden_states.record_stream(ov_stream)
+            if shared_pre_quant is not None:
+                shared_pre_quant.q.record_stream(ov_stream)
+                shared_pre_quant.scale.record_stream(ov_stream)
+            with torch.cuda.stream(ov_stream):
+                _pre_launched_s_out = moe._forward_shared_experts(
+                    hidden_states, pre_quant_input=shared_pre_quant
+                )
+            ev_done0 = getattr(pre_staged_w4a8_buf, "_w4a8_ev_shared_done", None)
+            if ev_done0 is None:
+                ev_done0 = torch.cuda.Event()
+                pre_staged_w4a8_buf._w4a8_ev_shared_done = ev_done0
+            ev_done0.record(ov_stream)
+
+            def _wait_shared_hook(_ev_start):
+                nonlocal deferred_shared_out
+                cur = torch.cuda.current_stream()
+                cur.wait_event(ev_done0)
+                s_out = _pre_launched_s_out
+                if s_out is not None:
+                    s_out.record_stream(cur)
+                    if (
+                        s_out.dtype == torch.bfloat16
+                        and s_out.is_contiguous()
+                        and s_out.shape == (num_tokens, moe.config.hidden_size)
+                    ):
+                        return s_out
+                deferred_shared_out = s_out
+                return None
+
+            launch_shared_hook = _wait_shared_hook
+        else:
+            # Mode 1 (default): launch shared_experts on ov_stream waiting on ev_start
+            # recorded right after W4A8_GEMM_2 (overlaps scatter_rank_partials + rank_barrier).
+            def _post_w2_shared_hook(ev_start):
+                nonlocal deferred_shared_out
+                cur = torch.cuda.current_stream()
+                if ev_start is not None:
+                    ov_stream.wait_event(ev_start)
+                else:
+                    ov_stream.wait_stream(cur)
+                hidden_states.record_stream(ov_stream)
+                if shared_pre_quant is not None:
+                    shared_pre_quant.q.record_stream(ov_stream)
+                    shared_pre_quant.scale.record_stream(ov_stream)
+                with torch.cuda.stream(ov_stream):
+                    s_out = moe._forward_shared_experts(
+                        hidden_states, pre_quant_input=shared_pre_quant
+                    )
+                ev_done = getattr(pre_staged_w4a8_buf, "_w4a8_ev_shared_done", None)
+                if ev_done is None:
+                    ev_done = torch.cuda.Event()
+                    pre_staged_w4a8_buf._w4a8_ev_shared_done = ev_done
+                ev_done.record(ov_stream)
+                cur.wait_event(ev_done)
+                if s_out is not None:
+                    s_out.record_stream(cur)
+                    if (
+                        s_out.dtype == torch.bfloat16
+                        and s_out.is_contiguous()
+                        and s_out.shape == (num_tokens, moe.config.hidden_size)
+                    ):
+                        return s_out
+                deferred_shared_out = s_out
+                return None
+
+            launch_shared_hook = _post_w2_shared_hook
+    else:
+        shared_output = None if fused_shared else moe._forward_shared_experts(
+            hidden_states, pre_quant_input=shared_pre_quant
+        )
+        fused_shared_out = (
+            shared_output
+            if (
+                fuse_w4a8_combine
+                and shared_output is not None
+                and shared_output.dtype == torch.bfloat16
+                and shared_output.is_contiguous()
+                and shared_output.shape == (num_tokens, moe.config.hidden_size)
+            )
+            else None
+        )
 
     with mega_stream_ctx:
         y = _run_mega_routed(
@@ -711,7 +809,10 @@ def forward_mega_moe(
             num_tokens,
             pre_staged_w4a8_buf=pre_staged_w4a8_buf,
             fused_shared_out=fused_shared_out,
+            launch_shared_hook=launch_shared_hook,
         )
+    if deferred_shared_out is not None:
+        shared_output = deferred_shared_out
 
     if fork_mega_moe:
         current_stream.wait_stream(overlap_stream)
@@ -732,6 +833,7 @@ def _run_mega_routed(
     *,
     pre_staged_w4a8_buf=None,
     fused_shared_out: Optional[torch.Tensor] = None,
+    launch_shared_hook=None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
@@ -804,6 +906,7 @@ def _run_mega_routed(
         shared_l2_weights=moe.mega_shared_l2_weights,
         pre_staged_w4a8_buf=pre_staged_w4a8_buf,
         fused_shared_out=fused_shared_out,
+        launch_shared_hook=launch_shared_hook,
     )
 
 
@@ -824,6 +927,7 @@ def run_mega_routed_experts(
     shared_l2_weights=None,
     pre_staged_w4a8_buf=None,
     fused_shared_out: Optional[torch.Tensor] = None,
+    launch_shared_hook=None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     from sglang.srt.runtime_context import get_parallel
@@ -903,6 +1007,7 @@ def run_mega_routed_experts(
                 x_pre_staged=(pre_staged_w4a8_buf is buf),
                 routed_scaling_factor=(routed_scaling_factor if fuse_post else 1.0),
                 shared_out=(fused_shared_out if fuse_post else None),
+                launch_shared_hook=(launch_shared_hook if fuse_post else None),
             )
             if not fuse_post:
                 if routed_scaling_factor != 1.0:
@@ -1163,6 +1268,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
     x_pre_staged: bool = False,
     routed_scaling_factor: float = 1.0,
     shared_out: Optional[torch.Tensor] = None,
+    launch_shared_hook=None,
 ):
     from megamoe.dcu_megamoe_opt import w4a8_ext
     from megamoe.w4a8 import w4a8_mega_moe
@@ -1199,6 +1305,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
         combine_group_map=getattr(experts, "mega_w4a8_combine_groups", None),
         routed_scaling_factor=routed_scaling_factor,
         shared_out=shared_out,
+        launch_shared_hook=launch_shared_hook,
     )
     return y
 
