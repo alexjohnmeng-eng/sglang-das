@@ -4142,7 +4142,10 @@ class DeepseekV4Model(nn.Module):
             # ROCm starts the tail after the source layer: the gfx950 fused boundary
             # runs a whole layer in one call, and the ROCm backend carries the source
             # layer's top-k and candidates into the tail itself.
-            self.tail_writes_source_kv = not _is_hip
+            self.tail_writes_source_kv = (not _is_hip) or (
+                _is_hcu
+                and os.environ.get("SGLANG_HCU_DSV41_TAIL_WRITES_SOURCE_KV", "1") == "1"
+            )
             self.late_layer_start = (
                 last_source if self.tail_writes_source_kv else last_source + 1
             )
@@ -4296,6 +4299,8 @@ class DeepseekV4Model(nn.Module):
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
         tail = None
         end_layer = self.end_layer
+        skipped_late_layers = False
+        attn_backend = None
         if (
             self.late_layer_start is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -4304,6 +4309,7 @@ class DeepseekV4Model(nn.Module):
             if getattr(attn_backend, "skip_late_layers", False):
                 # A mid-chunk prefill: nothing reads the later layers' rows.
                 end_layer = self.late_layer_start
+                skipped_late_layers = True
                 _log_mid_chunk_decoder_skip_once(end_layer)
             else:
                 tail = attn_backend.tail_forward_metadata.late_layer_tail
@@ -4489,7 +4495,30 @@ class DeepseekV4Model(nn.Module):
             residual_batch.clear(forward_batch)
         # The last run layer may have deferred its post to the next one.
         state = state.materialized(self.layers[end_layer - 1].hc_cfg)
-        if end_layer < self.end_layer and capture_dspark:
+        if (
+            skipped_late_layers
+            and self.tail_writes_source_kv
+            and end_layer < self.end_layer
+        ):
+            # Mid-chunk stopped before last_source: still write its full compressed
+            # KV and indexer K so later chunks / decode can read them.
+            source = self.layers[end_layer]
+            attn_backend.write_tail_source_kv(
+                layer=source.self_attn,
+                x=mhc.combine(source.attn_hc, state),
+                positions=positions,
+                forward_batch=forward_batch,
+            )
+            attn_backend.tail_source_kv_layer_id = None
+        skip_mid_chunk_post = (
+            skipped_late_layers
+            and self.pp_group.world_size == 1
+            and not forward_batch.encoder_swa_replay
+            and not forward_batch.return_logprob
+            and getattr(forward_batch, "pd_hidden_capture_layer_ids", None) is None
+            and os.environ.get("SGLANG_DSV41_SKIP_MID_CHUNK_POST_L20", "1") == "1"
+        )
+        if end_layer < self.end_layer and capture_dspark and not skip_mid_chunk_post:
             # Keep the capture list whole; these rows precede every SWA window
             # that later reads them, the DSpark draft's included.
             for i in sorted(dspark_layers_to_capture):
@@ -4959,6 +4988,22 @@ class DeepseekV4Model(nn.Module):
             and self.pp_group.is_last_rank
         ):
             pd_aux_hidden_states = local_dspark_aux_hidden_states
+
+        if (
+            self.late_layer_start is not None
+            and tail is None
+            and self.pp_group.world_size == 1
+            and not cp_v2_active
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not forward_batch.encoder_swa_replay
+            and not forward_batch.return_logprob
+            and getattr(forward_batch, "pd_hidden_capture_layer_ids", None) is None
+            and getattr(get_attn_backend(), "skip_late_layers", False)
+            and os.environ.get("SGLANG_DSV41_SKIP_MID_CHUNK_POST_L20", "1") == "1"
+        ):
+            if capture_dspark:
+                return (None, None), None
+            return None, None
 
         if isinstance(pd_aux_hidden_states, AuxHiddenStatePacker):
             pd_aux_hidden = pd_aux_hidden_states.finalize()
@@ -5760,6 +5805,25 @@ class DeepseekV4ForCausalLM(nn.Module):
         ``hidden_states`` is ``(hidden, pre_hc_head)`` or, when aux capture is
         on, ``((hidden, pre_hc_head), aux_hidden_states)``.
         """
+        if (
+            isinstance(hidden_states, tuple)
+            and len(hidden_states) == 2
+            and (
+                (hidden_states[0] is None and hidden_states[1] is None)
+                or (
+                    isinstance(hidden_states[0], tuple)
+                    and len(hidden_states[0]) == 2
+                    and hidden_states[0][0] is None
+                    and hidden_states[0][1] is None
+                    and hidden_states[1] is None
+                )
+            )
+        ):
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=None,
+                mid_chunk_skipped=True,
+            )
         aux_hidden_states = None
         pd_aux_hidden_states = None
         capture_aux_hidden_states = (

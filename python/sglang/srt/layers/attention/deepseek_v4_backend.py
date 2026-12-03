@@ -2625,7 +2625,7 @@ class DeepseekV4AttnBackend(
         # buffers; carry the tail rows into the tail metadata's (padding stays -1).
         full_core = saved[0].core_attn_metadata
         tail_core = tail_metadata.core_attn_metadata
-        if _is_hcu:
+        if _is_hcu and self.tail_source_kv_layer_id is None:
             # HCU starts the tail after the KV source layer; consumers must
             # retain the source top-k rows selected before the metadata switch.
             for ratio in tail_core.low_ratios:

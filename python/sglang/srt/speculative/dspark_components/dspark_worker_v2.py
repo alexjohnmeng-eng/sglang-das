@@ -1043,6 +1043,35 @@ class DSparkWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
 
+        if logits_output is not None and getattr(
+            logits_output, "mid_chunk_skipped", False
+        ):
+            draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
+            if (
+                getattr(draft_pool, "swa_valid_from", None) is not None
+                and batch.encoder_swa_reset is not None
+            ):
+                placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
+                if placed:
+                    draft_pool.set_swa_valid_from(
+                        batch.req_pool_indices[placed],
+                        torch.tensor(
+                            [batch.prefix_lens[i] for i in placed],
+                            dtype=torch.int64,
+                            device=self.device,
+                        ),
+                    )
+            batch_output.kv_loc_plan = None
+            logits_output.dspark_context_is_raw_projected = False
+            logits_output.hidden_states = None
+            logits_output.hidden_states_token_indices = None
+            if next_token_ids is not None:
+                batch_output.next_draft_input = make_next_draft_input(
+                    bonus_tokens=next_token_ids,
+                    new_seq_lens=batch.seq_lens,
+                )
+            return batch_output
+
         if target_hidden is None and self.ps.pp_size <= 1:
             raise RuntimeError(
                 "DSpark requires target aux hidden capture for prefill, but got None. "

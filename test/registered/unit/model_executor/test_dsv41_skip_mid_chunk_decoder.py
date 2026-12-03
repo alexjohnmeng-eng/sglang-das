@@ -124,6 +124,24 @@ class TestSkipGate(CustomTestCase):
         self.assertFalse(self.decide([131088], [65536], return_logprob=True))
         self.assertFalse(self.decide([131088], [98304], return_logprob=True))
 
+    def test_input_shorter_than_swa_window_never_skips(self):
+        # Inputs shorter than SWA_WINDOW (including < cp_size=8) must never skip
+        # late layers, whether standalone or mixed with longer mid-chunk requests.
+        for prompt_len in (1, 5, 7, 8, 16, 64, SWA_WINDOW - 1, SWA_WINDOW):
+            self.assertFalse(
+                self.decide([prompt_len], [prompt_len], extend=[prompt_len]),
+                prompt_len,
+            )
+            if prompt_len > 1:
+                self.assertFalse(
+                    self.decide([prompt_len], [1], extend=[1]),
+                    (prompt_len, 1),
+                )
+            self.assertFalse(
+                self.decide([100000, prompt_len], [28672, prompt_len], extend=[28672, prompt_len]),
+                ("mixed", prompt_len),
+            )
+
     def test_full_hidden_reader_and_dspark_tail_capture_differ(self):
         self.assertFalse(self.decide([100000], [32768], full_hidden=True, dspark=False))
         self.assertTrue(self.decide([100000], [32768], full_hidden=True, dspark=True))
@@ -185,7 +203,7 @@ class TestEquivalence(CustomTestCase):
         return live
 
     def test_live_rows_unchanged(self):
-        lens = (1, 127, 128, 129, 255, 4096, 32768 + 50, 32768 + 127, 32768 + 128)
+        lens = (1, 5, 7, 8, 16, 64, 127, 128, 129, 255, 4096, 28672, 28672 + 127, 28672 + 128, 32768 + 50, 32768 + 127, 32768 + 128)
         for prompt_len in lens + (32768 + 129, 100000, 131072):
             for chunk in (128, 1000, 4096, 32768):
                 case = (prompt_len, chunk)
