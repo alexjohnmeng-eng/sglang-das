@@ -4636,16 +4636,25 @@ class DeepseekV4Model(nn.Module):
             if use_cp_embed_rs:
                 from sglang.kernels.ops.layernorm.mhc import hc_broadcast
                 if not get_attn_tp_context().input_scattered:
-                    reordered_ids = (
-                        input_ids.view(-1, cp_size).t().contiguous().view(-1)
+                    from sglang.srt.layers.utils.hcu_cp_utils import (
+                        try_hcu_ipc_vocab_embed_rs,
                     )
-                    partial = self.embed_tokens._embed_local_shard(reordered_ids)
-                    local_hidden = torch.empty(
-                        (input_ids.shape[0] // cp_size, partial.shape[-1]),
-                        dtype=partial.dtype,
-                        device=partial.device,
+                    local_hidden = try_hcu_ipc_vocab_embed_rs(
+                        self.embed_tokens, input_ids, cp_size
                     )
-                    get_parallel().tp_group.reduce_scatter_tensor(local_hidden, partial)
+                    if local_hidden is None:
+                        reordered_ids = (
+                            input_ids.view(-1, cp_size).t().contiguous().view(-1)
+                        )
+                        partial = self.embed_tokens._embed_local_shard(reordered_ids)
+                        local_hidden = torch.empty(
+                            (input_ids.shape[0] // cp_size, partial.shape[-1]),
+                            dtype=partial.dtype,
+                            device=partial.device,
+                        )
+                        get_parallel().tp_group.reduce_scatter_tensor(
+                            local_hidden, partial
+                        )
                     hidden_states = hc_broadcast(local_hidden, self.hc_mult)
                     mhc_cp_split_done = True
                 else:

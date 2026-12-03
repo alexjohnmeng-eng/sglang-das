@@ -497,6 +497,127 @@ def try_hcu_ipc_cp_all_gather(
     return _HCU_IPC_CP_WORKSPACE.all_gather(input_tensor, interleave=interleave)
 
 
+
+_HCU_IPC_EMBED_WORKSPACE = None
+_HCU_IPC_EMBED_FAILED = False
+
+
+class _HcuIpcEmbedWorkspace:
+    """Static HIP-IPC workspace for direct 8-rank VocabParallelEmbedding ReduceScatter."""
+
+    def __init__(self, tp_group, buf_bytes: int):
+        import torch.distributed as dist
+        from megamoe import _C
+        from megamoe.dcu_megamoe_opt import w4a8_ext
+
+        self._ext = w4a8_ext
+        self.tp_size = tp_group.world_size
+        self.tp_rank = tp_group.rank_in_group
+        self.buf_bytes = buf_bytes
+        self.seq_id = 0
+
+        self.buf_tensor, buf_ptr, buf_handle = _C.allocate_hip_ipc_buffer(buf_bytes)
+        handles = [None] * self.tp_size
+        dist.all_gather_object(handles, buf_handle, group=tp_group.cpu_group)
+        peer_ptrs = _C.open_hip_ipc_handles(handles, self.tp_rank)
+        peer_ptrs[self.tp_rank] = buf_ptr
+
+        sig_bytes = 256
+        sig_ptr, sig_handle = _C.allocate_hip_ipc_signal_buffer(sig_bytes)
+        w4a8_ext.ipc_zero_ptr(sig_ptr, sig_bytes)
+        sig_handles = [None] * self.tp_size
+        dist.all_gather_object(sig_handles, sig_handle, group=tp_group.cpu_group)
+        sig_ptrs = _C.open_hip_ipc_handles(sig_handles, self.tp_rank)
+        sig_ptrs[self.tp_rank] = sig_ptr
+
+        torch.cuda.synchronize()
+        dist.barrier(group=tp_group.cpu_group)
+
+        dev = self.buf_tensor.device
+        self._peer_ptrs_raw = peer_ptrs
+        self._sig_ptrs_raw = sig_ptrs
+        self._sig_ptr_local = sig_ptr
+        self.peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=dev)
+        self.sig_ptrs = torch.tensor(sig_ptrs, dtype=torch.int64, device=dev)
+
+    def embed_scatter(self, embed_tokens, input_ids: torch.Tensor) -> torch.Tensor:
+        n_local = input_ids.shape[0] // self.tp_size
+        weight = embed_tokens.weight
+        out = torch.empty(
+            (n_local, weight.shape[1]),
+            dtype=weight.dtype,
+            device=weight.device,
+        )
+        if n_local == 0:
+            return out
+        si = embed_tokens.shard_indices
+        self.seq_id += 1
+        self._ext.ipc_vocab_embed_scatter_bf16(
+            input_ids.contiguous(),
+            weight,
+            out,
+            self.peer_ptrs,
+            self.sig_ptrs,
+            self.buf_bytes,
+            si.org_vocab_start_index,
+            si.org_vocab_end_index,
+            si.num_org_vocab_padding,
+            si.added_vocab_start_index,
+            si.added_vocab_end_index,
+            self.tp_rank,
+            self.tp_size,
+            self.seq_id,
+        )
+        return out
+
+
+def try_hcu_ipc_vocab_embed_rs(embed_tokens, input_ids: torch.Tensor, cp_size: int):
+    global _HCU_IPC_EMBED_WORKSPACE, _HCU_IPC_EMBED_FAILED
+    import os
+    from sglang.srt.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    if (
+        _HCU_IPC_EMBED_FAILED
+        or cp_size != 8
+        or os.getenv("SGLANG_HCU_IPC_EMBED_RS", "0") != "1"
+        or not input_ids.is_cuda
+        or input_ids.dtype not in (torch.int32, torch.int64)
+        or torch.cuda.is_current_stream_capturing()
+        or not isinstance(getattr(embed_tokens, "quant_method", None), UnquantizedEmbeddingMethod)
+        or getattr(embed_tokens, "output_dtype", None) not in (None, torch.bfloat16)
+    ):
+        return None
+    weight = getattr(embed_tokens, "weight", None)
+    if (
+        weight is None
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or (weight.shape[1] % 8 != 0)
+    ):
+        return None
+    n_local = input_ids.shape[0] // cp_size
+    out_bytes = n_local * weight.shape[1] * 2
+    buf_bytes = int(os.getenv("SGLANG_HCU_IPC_EMBED_BUF_MB", "24")) * 1024 * 1024
+    if out_bytes > buf_bytes:
+        return None
+    if _HCU_IPC_EMBED_WORKSPACE is None:
+        try:
+            tp_group = get_parallel().tp_group
+            if tp_group.world_size != 8:
+                _HCU_IPC_EMBED_FAILED = True
+                return None
+            _HCU_IPC_EMBED_WORKSPACE = _HcuIpcEmbedWorkspace(tp_group, buf_bytes)
+        except Exception as exc:
+            logger.warning("HCU IPC embed workspace init failed, falling back to NCCL: %s", exc)
+            _HCU_IPC_EMBED_FAILED = True
+            return None
+    if out_bytes > _HCU_IPC_EMBED_WORKSPACE.buf_bytes:
+        return None
+    return _HCU_IPC_EMBED_WORKSPACE.embed_scatter(embed_tokens, input_ids)
+
+
 def cp_all_gather_rerange_output(
     input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False
 ):
