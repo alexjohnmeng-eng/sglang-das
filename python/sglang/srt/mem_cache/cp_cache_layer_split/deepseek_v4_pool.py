@@ -874,7 +874,9 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             and num_reqs is not None
         ):
             static_size = contiguous_request_page_capacity(
-                read_indices.numel() if read_indices is not None else read_token_capacity,
+                read_token_capacity
+                if read_token_capacity is not None
+                else read_indices.numel(),
                 num_reqs,
                 pool.page_size,
                 max_pages,

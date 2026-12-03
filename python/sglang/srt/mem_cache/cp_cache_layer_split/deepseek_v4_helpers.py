@@ -1,10 +1,17 @@
 """DeepSeek V4.1 wrappers around the LayerSplit pool API."""
 
+import os
+
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cp_cache_layer_split.deepseek_v4_pool import (
     CpCacheLayerSplitDeepSeekV4TokenToKVPool,
 )
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    get_req_to_token_pool,
+)
 
 
 def is_cp_cache_layer_split_deepseek_v4_pool(pool) -> bool:
@@ -110,6 +117,32 @@ def maybe_prefetch_cp_kv_extra(pool, layer_id: int, forward_batch=None) -> None:
                     (seq_len + ratio - 1) // ratio for seq_len in seq_lens
                 )
                 num_reqs = len(seq_lens)
+                if (
+                    ratio == 1
+                    and layer_id == pool.source_layer_of(layer_id)
+                    and os.environ.get("SGLANG_HCU_CP_TAIL_FULL_READ_REUSE") == "1"
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    # The allocator maps each logical page to one physical page.
+                    # Select its first token for every live page, including pages
+                    # only the late consumers can reach through their top-k.
+                    page_size = pool.kv_pools[ratio].page_size
+                    req_to_token = get_req_to_token_pool().req_to_token
+                    req_ids = forward_batch.req_pool_indices.to(torch.long)
+                    page_tokens = [
+                        req_to_token[:, :seq_len:page_size]
+                        .index_select(0, req_ids[r : r + 1])
+                        .flatten()
+                        for r, seq_len in enumerate(seq_lens)
+                        if seq_len > 0
+                    ]
+                    if page_tokens:
+                        read_indices = (
+                            page_tokens[0]
+                            if len(page_tokens) == 1
+                            else torch.cat(page_tokens)
+                        )
+                        cache_full_read = True
             pool.prefetch_low_ratio_extra_layer(
                 layer_id,
                 core.sparse_page_indices(ratio),
