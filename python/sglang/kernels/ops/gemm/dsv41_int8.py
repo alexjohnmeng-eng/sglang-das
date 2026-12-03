@@ -330,6 +330,7 @@ def _prepare_packed_weight(w):
  if w.dtype!=torch.int8 or not w.is_contiguous() or w.ndim!=2:return
  n0,k=w.shape;g=8 if (n0,k)==(8192,4096) else 1;n=n0//g;role=_role(g,n,k)
  if role is None:return
+ if role=='wo_a' and os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1':return
  for m in ([1,256] if role in ('markov_tp8','markov_full') else [1]):
   batches,lda,astride,_,_=_layout(role,m,g,n,k);_pack(w,g,n,k,batches,lda,astride)
 
