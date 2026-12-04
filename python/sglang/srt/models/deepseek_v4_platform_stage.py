@@ -147,7 +147,14 @@ class NonCudaDecoderMixin:
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
             residual = state.residual
-            quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
+            quantized = (
+                []
+                if (
+                    self.self_attn.accepts_mxfp8_swizzled_input()
+                    or self.self_attn.accepts_int8_per_token_input()
+                )
+                else None
+            )
             precomputed = state.stats
             if precomputed is None:
                 mhc.fork_stats_stream(stats_stream)
@@ -184,7 +191,8 @@ class NonCudaDecoderMixin:
             precomputed = state.stats
             if precomputed is None:
                 mhc.fork_stats_stream(stats_stream)
-            x = mhc.combine(self.ffn_hc, state)
+            w4a8_staged = []
+            x = mhc.combine(self.ffn_hc, state, w4a8_staged)
             state.release()
             del state
             fuse_all_reduce_mhc = self._can_fuse_ffn_mhc and can_fuse_all_reduce(
@@ -196,6 +204,7 @@ class NonCudaDecoderMixin:
                 input_ids=input_ids,
                 input_ids_global=input_ids_global,
                 return_moe_output=fuse_all_reduce_mhc,
+                pre_staged_w4a8=w4a8_staged[0] if w4a8_staged else None,
             )
             del x
             return mhc.run_moe_post(
@@ -217,10 +226,20 @@ class NonCudaDecoderMixin:
         if self.local_boundary is not None:
             return
         # ATTN[i] -> MOE[i]
+        w4a8_moe = (
+            self.mlp
+            if getattr(
+                getattr(self.mlp, "experts", None),
+                "_mega_moe_hcu_w4a8_weights",
+                False,
+            )
+            else None
+        )
         self.local_boundary = mhc.make_boundary(
             self.post_attention_layernorm,
             accepts_mxfp8=False,
             hc=self.ffn_hc,
+            w4a8_moe=w4a8_moe,
         )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:
@@ -228,6 +247,7 @@ class NonCudaDecoderMixin:
                 self._next_layer.input_layernorm,
                 accepts_mxfp8=self._next_layer.self_attn.accepts_mxfp8_swizzled_input(),
                 hc=self._next_layer.attn_hc,
+                accepts_int8=self._next_layer.self_attn.accepts_int8_per_token_input(),
             )
 
     def forward(
@@ -335,6 +355,7 @@ class NonCudaDecoderMixin:
         input_ids: Optional[torch.Tensor],
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
+        pre_staged_w4a8=None,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
         prepared = MoeRowTransport(
             self.mlp,
@@ -344,6 +365,8 @@ class NonCudaDecoderMixin:
             input_ids_global,
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
         )
+        if pre_staged_w4a8 is not None and prepared.input is not hidden_states:
+            pre_staged_w4a8 = None
         with prepared.scope():
             return_moe_output = (
                 return_moe_output
@@ -351,13 +374,18 @@ class NonCudaDecoderMixin:
                 and not prepared._use_tp_moe_gather
                 and not prepared._use_tp_attn_a2a_scatter
             )
-            hidden_states = self.mlp(
-                prepared.input,
-                forward_batch,
+            mlp_kwargs = dict(
                 input_ids=prepared.input_ids,
                 input_ids_global=prepared.input_ids_global,
                 skip_shared_experts=prepared.do_shared_local,
                 return_moe_output=return_moe_output,
+            )
+            if pre_staged_w4a8 is not None:
+                mlp_kwargs["pre_staged_w4a8"] = pre_staged_w4a8
+            hidden_states = self.mlp(
+                prepared.input,
+                forward_batch,
+                **mlp_kwargs,
             )
         prepared.input = None
         return prepared.return_output(hidden_states)

@@ -109,7 +109,7 @@ def _postprocess_vision_topk(
         weights = torch.cat((routed_weights, weights[:, routed_count:]), dim=-1)
     else:
         indices, weights = routed_ids, routed_weights
-    if num_token_non_padded is not None:
+    if num_token_non_padded is not None and (num_shared > 0 or not is_hcu()):
         _mask_topk_ids_padded_region(indices, num_token_non_padded)
         _zero_topk_weights_padded_region(weights, num_token_non_padded)
     if packed_topk is not None:

@@ -1162,6 +1162,7 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        pre_staged_w4a8=None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
@@ -1187,6 +1188,7 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 forward_batch,
                 input_ids_global=input_ids_global,
+                pre_staged_w4a8=pre_staged_w4a8,
             )
 
         num_token_non_padded = (

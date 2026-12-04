@@ -1513,6 +1513,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     # Its real rows still form a prefix of each strided shard.
                     metadata = self.attn_cp_metadata
                     if metadata.moe_local_token_count is None:
+                        from sglang.srt.layers.attention.dsa.utils import cal_padded_tokens
+
                         total = self.global_num_token_non_padded_cpu
                         if total is None:
                             total = sum(self.extend_seq_lens_cpu)
@@ -1522,11 +1524,23 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                             (total + parallel.attn_cp_size - 1 - parallel.attn_cp_rank)
                             // parallel.attn_cp_size,
                         )
-                        # Fill on device instead of synchronously uploading a CPU scalar.
-                        metadata.moe_local_token_count = torch.full(
-                            (), local, dtype=torch.int32, device=self.input_ids.device
+                        physical_local = (
+                            cal_padded_tokens(self)
+                            if self.global_num_tokens_cpu is not None
+                            else None
                         )
-                    return metadata.moe_local_token_count
+                        if physical_local is not None and local >= physical_local:
+                            metadata.moe_local_token_count = False
+                        else:
+                            # Fill on device instead of synchronously uploading a CPU scalar.
+                            metadata.moe_local_token_count = torch.full(
+                                (), local, dtype=torch.int32, device=self.input_ids.device
+                            )
+                    return (
+                        None
+                        if metadata.moe_local_token_count is False
+                        else metadata.moe_local_token_count
+                    )
 
         if self.num_token_non_padded is None:
             return None

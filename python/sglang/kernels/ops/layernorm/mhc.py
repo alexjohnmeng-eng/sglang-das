@@ -2898,7 +2898,6 @@ def hc_mix_stats_sinkhorn_deepgemm(
 
 # DeepGEMM provides the fused Mega mHC kernel.
 # https://github.com/deepseek-ai/DeepGEMM
-@functools.lru_cache(maxsize=1)
 class _MegaMhcGfx936Backend:
     def __init__(self, ext, fallback):
         self._ext = ext
@@ -2935,6 +2934,10 @@ class _MegaMhcGfx936Backend:
         new_comb_res_mix,
         y_bf16,
         fn_packed,
+        q_out=None,
+        scale_out=None,
+        q_local_out=None,
+        scale_local_out=None,
     ):
         if (
             hc_mult == 4
@@ -2943,6 +2946,36 @@ class _MegaMhcGfx936Backend:
             and fn_packed.dtype == torch.bfloat16
             and fn_packed.numel() == 48 * 20480
         ):
+            if q_out is not None and scale_out is not None:
+                return bool(
+                    self._ext.mega_mhc_gfx936(
+                        x.contiguous(),
+                        residual.contiguous(),
+                        shifted_prev_mix.contiguous(),
+                        post_mix.contiguous(),
+                        comb_res_mix.contiguous(),
+                        fn_packed,
+                        mix_scales.contiguous(),
+                        mix_bases.contiguous(),
+                        rmsnorm_weight.contiguous(),
+                        new_residual,
+                        y_bf16,
+                        new_prev_mix,
+                        new_post_mix,
+                        new_comb_res_mix,
+                        float(hc_norm_eps),
+                        float(hc_pre_eps),
+                        float(hc_post_scale),
+                        float(sinkhorn_eps),
+                        int(num_sinkhorn_iters),
+                        float(rmsnorm_eps),
+                        float(rmsnorm_scale),
+                        q_out,
+                        scale_out,
+                        q_local_out,
+                        scale_local_out,
+                    )
+                )
             self._ext.mega_mhc_gfx936(
                 x.contiguous(),
                 residual.contiguous(),
@@ -2966,7 +2999,7 @@ class _MegaMhcGfx936Backend:
                 float(rmsnorm_eps),
                 float(rmsnorm_scale),
             )
-            return
+            return False
         self._fallback.mega_mhc(
             x=x,
             residual=residual,
@@ -3083,6 +3116,11 @@ def hcu_mhc_mega_boundary(
     sinkhorn_iters,
     *,
     fn_packed,
+    q_out=None,
+    scale_out=None,
+    q_local_out=None,
+    scale_local_out=None,
+    return_quant_status=False,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
@@ -3096,32 +3134,47 @@ def hcu_mhc_mega_boundary(
     next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
     next_post = torch.empty_like(next_pre)
     next_comb = torch.empty_like(comb)
-    hcu_mega_mhc_backend().mega_mhc(
-        x=x,
-        residual=residual,
-        shifted_prev_mix=pre.unsqueeze(-1),
-        post_mix=post.unsqueeze(-1),
-        comb_res_mix=comb,
-        fn=fn,
-        mix_scales=scale,
-        mix_bases=base,
-        hc_mult=hc,
-        hc_norm_eps=rms_eps,
-        hc_pre_eps=hc_eps,
-        hc_post_scale=2.0,
-        sinkhorn_eps=hc_eps,
-        num_sinkhorn_iters=sinkhorn_iters,
-        rmsnorm_weight=weight,
-        rmsnorm_eps=norm_eps,
-        rmsnorm_scale=1.0,
-        new_residual=updated,
-        new_prev_mix=next_pre,
-        new_post_mix=next_post,
-        new_comb_res_mix=next_comb,
-        y_bf16=normalized,
-        fn_packed=fn_packed,
+    backend = hcu_mega_mhc_backend()
+    extra_kw = {}
+    if q_out is not None and scale_out is not None and isinstance(backend, _MegaMhcGfx936Backend):
+        extra_kw = dict(
+            q_out=q_out,
+            scale_out=scale_out,
+            q_local_out=q_local_out,
+            scale_local_out=scale_local_out,
+        )
+    fused_quant = bool(
+        backend.mega_mhc(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=pre.unsqueeze(-1),
+            post_mix=post.unsqueeze(-1),
+            comb_res_mix=comb,
+            fn=fn,
+            mix_scales=scale,
+            mix_bases=base,
+            hc_mult=hc,
+            hc_norm_eps=rms_eps,
+            hc_pre_eps=hc_eps,
+            hc_post_scale=2.0,
+            sinkhorn_eps=hc_eps,
+            num_sinkhorn_iters=sinkhorn_iters,
+            rmsnorm_weight=weight,
+            rmsnorm_eps=norm_eps,
+            rmsnorm_scale=1.0,
+            new_residual=updated,
+            new_prev_mix=next_pre,
+            new_post_mix=next_post,
+            new_comb_res_mix=next_comb,
+            y_bf16=normalized,
+            fn_packed=fn_packed,
+            **extra_kw,
+        )
     )
-    return updated, normalized, (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
+    stats = (next_pre.squeeze(-1), next_post.squeeze(-1), next_comb)
+    if return_quant_status:
+        return updated, normalized, stats, fused_quant
+    return updated, normalized, stats
 
 
 def hc_combine(

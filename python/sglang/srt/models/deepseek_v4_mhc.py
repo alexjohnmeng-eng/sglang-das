@@ -116,7 +116,22 @@ class HcQuantized(NamedTuple):
     swizzled: Mxfp8SwizzledInput
 
 
-HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
+class HcInt8Quantized(NamedTuple):
+    """Normed, and already dynamic per-token INT8 quantized for wqkv_a."""
+
+    rows: torch.Tensor
+    int8: Any
+
+
+class HcW4A8PreStaged(NamedTuple):
+    """Normed, and already INT8 quantized into MegaMoE W4A8 symmetric + shared buffers."""
+
+    rows: torch.Tensor
+    buf: Any
+    shared_pre_quant: Any
+
+
+HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized, HcInt8Quantized, HcW4A8PreStaged]
 """The next sublayer's input, built by the previous post; a receiver skips step 2
 (and ``pre``) entirely. Always normed -- combine and norm travel together."""
 
@@ -195,7 +210,7 @@ class HcState(msgspec.Struct):
         if isinstance(self.streams, HcPending):  # HIP-only path
             return HcState(HcPending(*(rows(t) for t in self.streams)), pre)
         input = None
-        if isinstance(self.input, HcNormed):
+        if isinstance(self.input, (HcNormed, HcInt8Quantized, HcW4A8PreStaged)):
             input = HcNormed(rows(self.input.rows))
         stats = None if self.stats is None else tuple(rows(t) for t in self.stats)
         return HcState(rows(self.streams), pre, input, stats)
@@ -214,6 +229,8 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8: bool
     norm_fusable: bool
     hc: Optional[HcSubLayer] = None
+    accepts_int8: bool = False
+    w4a8_moe: Optional[Any] = None
 
 
 def is_deferred_finalize(routed) -> bool:
@@ -226,7 +243,12 @@ def is_deferred_finalize(routed) -> bool:
 
 
 def make_boundary(
-    norm: RMSNorm, *, accepts_mxfp8: bool, hc: Optional[HcSubLayer] = None
+    norm: RMSNorm,
+    *,
+    accepts_mxfp8: bool,
+    hc: Optional[HcSubLayer] = None,
+    accepts_int8: bool = False,
+    w4a8_moe: Optional[Any] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -242,6 +264,8 @@ def make_boundary(
             and norm.weight.is_contiguous()
         ),
         hc=hc,
+        accepts_int8=accepts_int8,
+        w4a8_moe=w4a8_moe,
     )
 
 
@@ -467,6 +491,14 @@ def combine(
     if isinstance(shortcut, HcQuantized):
         assert quantized is not None
         quantized.append(shortcut.swizzled)
+        return shortcut.rows
+    if isinstance(shortcut, HcInt8Quantized):
+        if quantized is not None:
+            quantized.append(shortcut.int8)
+        return shortcut.rows
+    if isinstance(shortcut, HcW4A8PreStaged):
+        if quantized is not None:
+            quantized.append((shortcut.buf, shortcut.shared_pre_quant))
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
@@ -733,8 +765,41 @@ def _post_fusion(
         and y.dtype == residual.dtype == torch.bfloat16
     ):
         from sglang.kernels.ops.layernorm.mhc import hcu_mhc_mega_boundary
+        from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+        from sglang.srt.model_executor.runner import get_is_capture_mode
 
-        updated, normalized, stats = hcu_mhc_mega_boundary(
+        fuse_quant_enabled = (
+            os.environ.get("SGLANG_HCU_MEGA_MHC_FUSE_QUANT", "1") == "1"
+            and y.shape[0] > 40
+            and y.shape[1] == 5120
+        )
+        q_out = scale_out = q_local_out = scale_local_out = None
+        w4a8_prep = None
+        want_attn_int8 = False
+        if (
+            fuse_quant_enabled
+            and next.w4a8_moe is not None
+            and mode.is_extend()
+            and not get_is_capture_mode()
+            and os.environ.get("SGLANG_HCU_W4A8_FUSED_IO", "1") == "1"
+            and os.environ.get("SGLANG_HCU_W4A8_SHARED_OVERLAP", "0") != "1"
+        ):
+            from sglang.srt.layers.moe.mega_moe import prepare_w4a8_quant_targets
+
+            try:
+                w4a8_prep = prepare_w4a8_quant_targets(
+                    next.w4a8_moe, y.shape[0], y.device
+                )
+            except Exception:
+                w4a8_prep = None
+            if w4a8_prep is not None:
+                _, q_out, scale_out, q_local_out, scale_local_out, _ = w4a8_prep
+        elif fuse_quant_enabled and next.accepts_int8:
+            want_attn_int8 = True
+            q_out = torch.empty((y.shape[0], 5120), dtype=torch.int8, device=y.device)
+            scale_out = torch.empty((y.shape[0], 1), dtype=torch.float32, device=y.device)
+
+        updated, normalized, stats, fused_quant_done = hcu_mhc_mega_boundary(
             y,
             residual,
             pre,
@@ -749,7 +814,45 @@ def _post_fusion(
             next_hc.norm.variance_epsilon,
             next_hc.cfg.sinkhorn_iters,
             fn_packed=next_hc.fn_packed,
+            q_out=q_out,
+            scale_out=scale_out,
+            q_local_out=q_local_out,
+            scale_local_out=scale_local_out,
+            return_quant_status=True,
         )
+        if fused_quant_done and w4a8_prep is not None:
+            buf, _, _, q_local, sf_local, use_shared_prequant = w4a8_prep
+            num_tokens = normalized.shape[0]
+            shared_pre_quant = None
+            if use_shared_prequant:
+                if q_local is not None and sf_local is not None:
+                    shared_pre_quant = Int8PerTokenInput(
+                        x=normalized,
+                        q=q_local[:num_tokens],
+                        scale=sf_local[:num_tokens].unsqueeze(-1),
+                    )
+                else:
+                    shared_pre_quant = Int8PerTokenInput(
+                        x=normalized,
+                        q=buf.x[:num_tokens],
+                        scale=buf.x_sf[:num_tokens].unsqueeze(-1),
+                    )
+            return HcState(
+                updated,
+                pre,
+                HcW4A8PreStaged(normalized, buf, shared_pre_quant),
+                stats,
+            )
+        if fused_quant_done and want_attn_int8:
+            return HcState(
+                updated,
+                pre,
+                HcInt8Quantized(
+                    normalized,
+                    Int8PerTokenInput(x=normalized, q=q_out, scale=scale_out),
+                ),
+                stats,
+            )
         return HcState(updated, pre, HcNormed(normalized), stats)
     if (
         next is not None

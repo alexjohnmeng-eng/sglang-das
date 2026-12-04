@@ -548,11 +548,80 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+def prepare_w4a8_quant_targets(
+    moe: DeepseekV2MoE,
+    num_tokens: int,
+    device: torch.device,
+):
+    """Resolve W4A8 symmetric buffer and optional local shared-expert quant targets."""
+    if num_tokens <= 0:
+        return None
+    if not getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False):
+        return None
+    num_max_tokens_per_rank = (
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    )
+    if num_tokens > num_max_tokens_per_rank:
+        return None
+    from sglang.srt.runtime_context import get_parallel
+
+    ep_group = get_parallel().moe_ep_group.device_group
+    buf = _get_mega_moe_symm_buffer(
+        ep_group,
+        num_experts=moe.experts.num_experts,
+        num_max_tokens_per_rank=num_max_tokens_per_rank,
+        num_topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        hidden=moe.config.hidden_size,
+        intermediate_hidden=moe.config.moe_intermediate_size,
+        num_shared_experts=0,
+        mma_type=_mega_moe_mma_type(moe.experts),
+        runtime=get_hcu_mega_moe_runtime(),
+        cuda_graph_max_tokens_per_rank=None,
+        quant_mode="w4a8",
+    )
+    gate_up = getattr(getattr(moe, "shared_experts", None), "gate_up_proj", None)
+    qm = getattr(gate_up, "quant_method", None) if gate_up is not None else None
+    use_shared_prequant = False
+    if qm is not None:
+        if not getattr(qm, "supports_prequantized_input", False) and hasattr(
+            qm, "enable_prequantized_input"
+        ):
+            qm.enable_prequantized_input(gate_up)
+        use_shared_prequant = bool(getattr(qm, "supports_prequantized_input", False))
+    q_local = None
+    sf_local = None
+    if (
+        use_shared_prequant
+        and os.environ.get("SGLANG_HCU_W4A8_CACHED_SHARED_QUANT", "1") == "1"
+    ):
+        q_local = getattr(buf, "_shared_q_local", None)
+        sf_local = getattr(buf, "_shared_sf_local", None)
+        if (
+            q_local is None
+            or q_local.shape[0] < num_max_tokens_per_rank
+            or q_local.device != device
+        ):
+            q_local = torch.empty(
+                (num_max_tokens_per_rank, 5120),
+                dtype=torch.int8,
+                device=device,
+            )
+            sf_local = torch.empty(
+                (num_max_tokens_per_rank,),
+                dtype=torch.float32,
+                device=device,
+            )
+            buf._shared_q_local = q_local
+            buf._shared_sf_local = sf_local
+    return buf, buf.x, buf.x_sf, q_local, sf_local, use_shared_prequant
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
+    pre_staged_w4a8=None,
 ) -> torch.Tensor:
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
@@ -614,7 +683,9 @@ def forward_mega_moe(
         and not fused_shared
         and os.environ.get("SGLANG_HCU_W4A8_FUSED_IO", "1") == "1"
     )
-    if fuse_w4a8_combine and num_tokens > 0 and hidden_states.dtype == torch.bfloat16 and hidden_states.shape[1] == 5120 and hidden_states.is_contiguous():
+    if pre_staged_w4a8 is not None and fuse_w4a8_combine:
+        pre_staged_w4a8_buf, shared_pre_quant = pre_staged_w4a8
+    elif fuse_w4a8_combine and num_tokens > 0 and hidden_states.dtype == torch.bfloat16 and hidden_states.shape[1] == 5120 and hidden_states.is_contiguous():
         try:
             from megamoe.dcu_megamoe_opt import w4a8_ext
             from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput

@@ -16,9 +16,35 @@ experts).  Keeping the solve on device avoids a per-layer host synchronization.
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
+
+_HIP_LA_TRIED = False
+_HIP_LA_SOLVE_FN = None
+_HIP_LA_BUILD_FN = None
+_HIP_LA_DISPATCH_FN = None
+
+
+def _get_hip_load_aware_fns():
+    global _HIP_LA_TRIED, _HIP_LA_SOLVE_FN, _HIP_LA_BUILD_FN, _HIP_LA_DISPATCH_FN
+    if not _HIP_LA_TRIED:
+        _HIP_LA_TRIED = True
+        _HIP_LA_SOLVE_FN = None
+        _HIP_LA_BUILD_FN = None
+        _HIP_LA_DISPATCH_FN = None
+        if os.environ.get("SGLANG_HCU_HIP_LOAD_AWARE", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _HIP_LA_SOLVE_FN = getattr(w4a8_ext, "load_aware_solve_probs_hip", None)
+                _HIP_LA_BUILD_FN = getattr(w4a8_ext, "load_aware_build_probs_from_counts_hip", None)
+                _HIP_LA_DISPATCH_FN = getattr(w4a8_ext, "dispatch_load_aware_hip", None)
+            except Exception:
+                _HIP_LA_SOLVE_FN = None
+                _HIP_LA_BUILD_FN = None
+                _HIP_LA_DISPATCH_FN = None
+    return _HIP_LA_SOLVE_FN, _HIP_LA_BUILD_FN, _HIP_LA_DISPATCH_FN
 import triton
 import triton.language as tl
 
@@ -317,6 +343,54 @@ def count_logical_experts(
     return counts
 
 
+def solve_load_aware_probabilities(
+    topk_ids: torch.Tensor,
+    counts: torch.Tensor,
+    num_valid_copies: torch.Tensor,
+    copy_ranks: torch.Tensor,
+    replicated_logical_ids: torch.Tensor,
+    replicated_candidate_ranks: torch.Tensor,
+    replicated_candidate_multiplicity: torch.Tensor,
+    probabilities: torch.Tensor,
+    num_replicated: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused count + waterfill probability solve (HIP fast path, Triton fallback)."""
+    solve_fn, _, _ = _get_hip_load_aware_fns()
+    num_logical, max_copies = probabilities.shape
+    num_ranks = replicated_candidate_ranks.shape[1]
+    if (
+        solve_fn is not None
+        and topk_ids.is_cuda
+        and num_logical <= 512
+        and num_ranks <= 16
+        and max_copies <= 16
+        and num_replicated <= 256
+    ):
+        return solve_fn(
+            topk_ids,
+            num_valid_copies,
+            copy_ranks,
+            replicated_logical_ids,
+            replicated_candidate_ranks,
+            replicated_candidate_multiplicity,
+            probabilities,
+            int(num_replicated),
+            num_token_non_padded,
+        )
+    local_counts = count_logical_experts(topk_ids, counts, num_token_non_padded)
+    return build_load_aware_probabilities(
+        local_counts,
+        num_valid_copies,
+        copy_ranks,
+        replicated_logical_ids,
+        replicated_candidate_ranks,
+        replicated_candidate_multiplicity,
+        probabilities,
+        num_replicated,
+    )
+
+
 def build_load_aware_probabilities(
     expert_counts: torch.Tensor,
     num_valid_copies: torch.Tensor,
@@ -330,6 +404,25 @@ def build_load_aware_probabilities(
     """Build per-physical-copy dispatch probabilities on the current stream."""
     num_logical, max_copies = probabilities.shape
     num_ranks = replicated_candidate_ranks.shape[1]
+    _, build_fn, _ = _get_hip_load_aware_fns()
+    if (
+        build_fn is not None
+        and probabilities.is_cuda
+        and num_logical <= 512
+        and num_ranks <= 16
+        and max_copies <= 16
+        and num_replicated <= 256
+    ):
+        return build_fn(
+            expert_counts,
+            num_valid_copies,
+            copy_ranks,
+            replicated_logical_ids,
+            replicated_candidate_ranks,
+            replicated_candidate_multiplicity,
+            probabilities,
+            int(num_replicated),
+        )
     block_logical = _next_power_of_2(num_logical)
     block_ranks = _next_power_of_2(num_ranks)
     block_replicated = replicated_logical_ids.numel()
@@ -372,10 +465,22 @@ def dispatch_load_aware(
             f"{tuple(probabilities.shape)} vs {tuple(logical_to_physical_map.shape)}"
         )
     topk_ids = topk_ids.contiguous()
-    output = torch.empty_like(topk_ids)
     num_elements = topk_ids.numel()
     if num_elements == 0:
-        return output
+        return torch.empty_like(topk_ids)
+    _, _, dispatch_fn = _get_hip_load_aware_fns()
+    if (
+        dispatch_fn is not None
+        and topk_ids.is_cuda
+        and logical_to_physical_map.stride(1) == 1
+    ):
+        return dispatch_fn(
+            topk_ids,
+            probabilities,
+            logical_to_physical_map,
+            int(seed & 0x7FFFFFFF),
+        )
+    output = torch.empty_like(topk_ids)
     block = 256
     max_copies = probabilities.shape[1]
     _dispatch_load_aware_kernel[(triton.cdiv(num_elements, block),)](

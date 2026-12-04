@@ -543,15 +543,12 @@ class LoadAwareReplicaSolver:
             return self._probabilities
 
         from sglang.srt.eplb.load_aware_dispatch import (
-            build_load_aware_probabilities,
-            count_logical_experts,
+            solve_load_aware_probabilities,
         )
 
-        local_counts = count_logical_experts(
-            topk_ids, self._local_counts, num_token_non_padded
-        )
-        return build_load_aware_probabilities(
-            local_counts,
+        return solve_load_aware_probabilities(
+            topk_ids,
+            self._local_counts,
             self.num_valid_copies,
             self.copy_ranks,
             self.replicated_logical_ids,
@@ -559,4 +556,5 @@ class LoadAwareReplicaSolver:
             self.replicated_candidate_multiplicity,
             self._probabilities,
             self.num_replicated,
+            num_token_non_padded,
         )

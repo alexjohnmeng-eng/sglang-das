@@ -1710,6 +1710,24 @@ class MQALayer(MqaAttentionBase):
         self._accepts_mxfp8_swizzled_input = ok
         return ok
 
+    def accepts_int8_per_token_input(self) -> bool:
+        """Whether wqkv_a consumes pre-quantized dynamic symmetric INT8 rows (HCU)."""
+        cached = getattr(self, "_accepts_int8_per_token_input", None)
+        if cached is not None:
+            return cached
+        ok = False
+        if (
+            _is_hcu
+            and self.fuse_wqa_wkv
+            and os.environ.get("SGLANG_HCU_MEGA_MHC_FUSE_QUANT", "1") == "1"
+        ):
+            wqkv_a = getattr(self, "wqkv_a", None)
+            qm = getattr(wqkv_a, "quant_method", None) if wqkv_a is not None else None
+            if qm is not None and hasattr(qm, "enable_prequantized_input"):
+                ok = bool(qm.enable_prequantized_input(wqkv_a))
+        self._accepts_int8_per_token_input = ok
+        return ok
+
     def _normalize_q_lora(
         self, q: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
