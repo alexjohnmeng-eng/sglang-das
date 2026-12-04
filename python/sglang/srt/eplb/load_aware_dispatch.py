@@ -400,6 +400,7 @@ def build_load_aware_probabilities(
     replicated_candidate_multiplicity: torch.Tensor,
     probabilities: torch.Tensor,
     num_replicated: int,
+    zero_after_read: bool = False,
 ) -> torch.Tensor:
     """Build per-physical-copy dispatch probabilities on the current stream."""
     num_logical, max_copies = probabilities.shape
@@ -422,6 +423,7 @@ def build_load_aware_probabilities(
             replicated_candidate_multiplicity,
             probabilities,
             int(num_replicated),
+            bool(zero_after_read),
         )
     block_logical = _next_power_of_2(num_logical)
     block_ranks = _next_power_of_2(num_ranks)

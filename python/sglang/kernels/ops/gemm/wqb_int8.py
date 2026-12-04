@@ -43,7 +43,7 @@ def _scaled_wqb(Q, W, SA, SB, Y, M,
                 BK: tl.constexpr = 128, GROUP: tl.constexpr = 8):
     pid = tl.program_id(0)
     num_m = tl.cdiv(M, BM)
-    num_n = tl.cdiv(N, BN)
+    num_n = N // BN
     per_group = GROUP * num_n
     group_id = pid // per_group
     first_m = group_id * GROUP
@@ -53,19 +53,21 @@ def _scaled_wqb(Q, W, SA, SB, Y, M,
     rm = pm * BM + tl.arange(0, BM)
     rn = pn * BN + tl.arange(0, BN)
     rk = tl.arange(0, BK)
+    rm_safe = tl.where(rm < M, rm, 0)
+    q_ptrs = Q + rm_safe[:, None] * K + rk[None, :]
+    w_ptrs = W + rn[None, :] * K + rk[:, None]
     acc = tl.zeros((BM, BN), tl.int32)
-    for kk in range(tl.cdiv(K, BK)):
-        ki = kk * BK + rk
-        a = tl.load(Q + rm[:, None] * K + ki[None, :],
-                    (rm[:, None] < M) & (ki[None, :] < K), 0)
-        b = tl.load(W + rn[None, :] * K + ki[:, None],
-                    (rn[None, :] < N) & (ki[:, None] < K), 0)
+    for _ in range(K // BK):
+        a = tl.load(q_ptrs)
+        b = tl.load(w_ptrs)
         acc = tl.dot(a, b, acc, out_dtype=tl.int32)
-    sa = tl.load(SA + rm, rm < M, 0)
-    sb = tl.load(SB + rn, rn < N, 0)
+        q_ptrs += BK
+        w_ptrs += BK
+    sa = tl.load(SA + rm_safe)
+    sb = tl.load(SB + rn)
     out = acc.to(tl.float32) * (sa[:, None] * sb[None, :])
     tl.store(Y + rm[:, None] * N + rn[None, :], out.to(tl.bfloat16),
-             (rm[:, None] < M) & (rn[None, :] < N))
+             mask=(rm[:, None] < M))
 
 
 def wqb_int8(a, b, scale_a, scale_b):
@@ -80,11 +82,13 @@ def wqb_int8(a, b, scale_a, scale_b):
         if m >= 1536:
             _scaled_wqb[(triton.cdiv(m, 128) * 128,)](
                 a, b, scale_a, scale_b, out, m,
-                BN=256, num_warps=4, num_stages=1, enable_fp_fusion=False,
+                BN=256, num_warps=4, num_stages=1,
+                matrix_instr_nonkdim=16, kpack=2, enable_fp_fusion=False,
             )
         else:
             _scaled_wqb[(triton.cdiv(m, 128) * 256,)](
                 a, b, scale_a, scale_b, out, m,
-                num_warps=4, num_stages=2, enable_fp_fusion=False,
+                num_warps=4, num_stages=2,
+                matrix_instr_nonkdim=16, kpack=2, enable_fp_fusion=False,
             )
     return out

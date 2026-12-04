@@ -522,6 +522,43 @@ def _dense_fp4_mqa_logits(
     return fn(q_fp4, kv_fp4, weights, ks, ke, False, max_seqlen_k)
 
 
+_HCU_W4A8_MQA_TRIED = False
+_HCU_W4A8_MQA_FN = None
+_HCU_WAVE_DEQ_TRIED = False
+_HCU_WAVE_DEQ_FNS = (None, None)
+
+
+def _get_hcu_w4a8_mqa_fn():
+    global _HCU_W4A8_MQA_TRIED, _HCU_W4A8_MQA_FN
+    if not _HCU_W4A8_MQA_TRIED:
+        _HCU_W4A8_MQA_TRIED = True
+        import os
+        if _is_hcu and os.environ.get("SGLANG_HCU_W4A8_DENSE_MQA", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _HCU_W4A8_MQA_FN = getattr(w4a8_ext, "fp8_fp4_mqa_logits", None)
+            except Exception:
+                _HCU_W4A8_MQA_FN = None
+    return _HCU_W4A8_MQA_FN
+
+
+def _get_hcu_wave_dequant_fns():
+    global _HCU_WAVE_DEQ_TRIED, _HCU_WAVE_DEQ_FNS
+    if not _HCU_WAVE_DEQ_TRIED:
+        _HCU_WAVE_DEQ_TRIED = True
+        import os
+        if _is_hcu and os.environ.get("SGLANG_HCU_WAVE_DEQUANT", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _HCU_WAVE_DEQ_FNS = (
+                    getattr(w4a8_ext, "dequant_v4_paged_wave_out", None),
+                    getattr(w4a8_ext, "dequant_v4_sparse_topk_wave_out", None),
+                )
+            except Exception:
+                _HCU_WAVE_DEQ_FNS = (None, None)
+    return _HCU_WAVE_DEQ_FNS
+
+
 def _hcu_dense_fp4_mqa_logits(
     q: Tuple[torch.Tensor, Optional[torch.Tensor]],
     kv_fp4: Tuple[torch.Tensor, torch.Tensor],
@@ -533,6 +570,16 @@ def _hcu_dense_fp4_mqa_logits(
     candidate_blocks: Optional[List[torch.Tensor]] = None,
     candidate_query_lens: Optional[List[int]] = None,
 ) -> torch.Tensor:
+    w4a8_mqa = _get_hcu_w4a8_mqa_fn()
+    if w4a8_mqa is not None:
+        if candidate_blocks is not None:
+            _log_lightop_candidate_fp4_indexer_once()
+            return w4a8_mqa(
+                q, kv_fp4, weights, ks, ke, False, max_seqlen_k,
+                candidate_blocks, candidate_query_lens,
+            )
+        _log_lightop_dense_fp4_indexer_once()
+        return w4a8_mqa(q, kv_fp4, weights, ks, ke, False, max_seqlen_k)
     from lightop.attention import fp8_fp4_mqa_logits as fn
 
     if candidate_blocks is not None:
@@ -7024,13 +7071,39 @@ class DeepseekV4AttnBackend(
             swa_slice = workspace[n_compressed:]
 
         swa_token_ids = cache.swa_token_ids
+        swa_k_layout = token_to_kv_pool.get_swa_key_layout()
+        wave_deq_fn, wave_sparse_fn = _get_hcu_wave_dequant_fns() if _is_hcu else (None, None)
+        is_fnuz = fp8_dtype == torch.float8_e4m3fnuz
         fused_swa_done = False
+        extra_page_map = None
         if is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool):
             if (
-                _is_hcu
+                wave_deq_fn is not None
+                and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
+                and swa_k_layout is KVLayout.V4
+                and swa_token_ids.numel() > 0
+                and (swa_slice.data_ptr() & 15) == 0
+                and (swa_slice.stride(0) & 7) == 0
+            ):
+                swa_page_map = token_to_kv_pool.get_flat_read_page_map(
+                    layer_id, family="swa"
+                )
+                if swa_page_map is not None:
+                    wave_deq_fn(
+                        token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
+                        swa_token_ids,
+                        swa_page_map,
+                        swa_slice,
+                        cache.swa_page_size,
+                        is_fnuz,
+                    )
+                    fused_swa_done = True
+            if (
+                not fused_swa_done
+                and _is_hcu
                 and envs.SGLANG_DSV41_FUSED_SWA_REMAP_DEQUANT.get()
                 and 0 < swa_token_ids.numel() <= 4096
-                and token_to_kv_pool.get_swa_key_layout() is KVLayout.V4
+                and swa_k_layout is KVLayout.V4
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 read_args = token_to_kv_pool.fused_swa_read_args(layer_id)
@@ -7049,24 +7122,63 @@ class DeepseekV4AttnBackend(
                     layer_id, swa_token_ids, family="swa"
                 )
             if flat_token_ids is not None:
-                flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
-                    layer_id, flat_token_ids, family="extra"
+                can_fuse_extra_pm = (
+                    (
+                        selected_topk
+                        and wave_sparse_fn is not None
+                        and (compressed_slice.data_ptr() & 15) == 0
+                        and (compressed_slice.stride(0) & 7) == 0
+                    )
+                    or (
+                        not selected_topk
+                        and compressed_slice is not None
+                        and wave_deq_fn is not None
+                        and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
+                        and extra_k_layout is KVLayout.V4
+                        and compressed_valid_count is None
+                        and (compressed_slice.data_ptr() & 15) == 0
+                        and (compressed_slice.stride(0) & 7) == 0
+                    )
                 )
+                if can_fuse_extra_pm:
+                    extra_page_map = token_to_kv_pool.get_flat_read_page_map(
+                        layer_id, family="extra"
+                    )
+                if extra_page_map is None:
+                    flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
+                        layer_id, flat_token_ids, family="extra"
+                    )
 
-        swa_k_layout = token_to_kv_pool.get_swa_key_layout()
         if selected_topk:
-            from lightop.kvcache import dsv4_dequantize_sparse_topk_out
+            if (
+                wave_sparse_fn is not None
+                and (compressed_slice.data_ptr() & 15) == 0
+                and (compressed_slice.stride(0) & 7) == 0
+            ):
+                compressed_valid_count = wave_sparse_fn(
+                    extra_k_cache.view(torch.uint8),
+                    flat_token_ids,
+                    combined_indices,
+                    combined_lens,
+                    compressed_slice,
+                    compressed_topk,
+                    extra_page_size,
+                    extra_page_map,
+                    is_fnuz,
+                )
+            else:
+                from lightop.kvcache import dsv4_dequantize_sparse_topk_out
 
-            compressed_valid_count = dsv4_dequantize_sparse_topk_out(
-                extra_k_cache.view(torch.uint8),
-                flat_token_ids,
-                combined_indices,
-                combined_lens,
-                compressed_slice,
-                compressed_topk,
-                extra_page_size,
-                fp8_fnuz=fp8_dtype == torch.float8_e4m3fnuz,
-            )
+                compressed_valid_count = dsv4_dequantize_sparse_topk_out(
+                    extra_k_cache.view(torch.uint8),
+                    flat_token_ids,
+                    combined_indices,
+                    combined_lens,
+                    compressed_slice,
+                    compressed_topk,
+                    extra_page_size,
+                    fp8_fnuz=is_fnuz,
+                )
         # HCU LightOp reads the packed V4 page bytes directly; the V4.1 layouts
         # keep the generic dequantizer.
         if (
@@ -7076,23 +7188,50 @@ class DeepseekV4AttnBackend(
             and swa_k_layout is KVLayout.V4
             and (compressed_valid_count is None or selected_topk)
         ):
-            from lightop.kvcache import dsv4_dequantize_k_cache_paged_out
-
-            # Match the original wrapper's byte view; keep the caller's slices.
             if compressed_slice is not None and not selected_topk:
-                dsv4_dequantize_k_cache_paged_out(
-                    extra_k_cache.view(torch.uint8),
-                    flat_token_ids,
-                    compressed_slice,
-                    extra_page_size,
-                )
+                if (
+                    wave_deq_fn is not None
+                    and (compressed_slice.data_ptr() & 15) == 0
+                    and (compressed_slice.stride(0) & 7) == 0
+                ):
+                    wave_deq_fn(
+                        extra_k_cache.view(torch.uint8),
+                        flat_token_ids,
+                        extra_page_map,
+                        compressed_slice,
+                        extra_page_size,
+                        is_fnuz,
+                    )
+                else:
+                    from lightop.kvcache import dsv4_dequantize_k_cache_paged_out
+                    dsv4_dequantize_k_cache_paged_out(
+                        extra_k_cache.view(torch.uint8),
+                        flat_token_ids,
+                        compressed_slice,
+                        extra_page_size,
+                    )
             if not fused_swa_done:
-                dsv4_dequantize_k_cache_paged_out(
-                    token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
-                    swa_token_ids,
-                    swa_slice,
-                    cache.swa_page_size,
-                )
+                if (
+                    wave_deq_fn is not None
+                    and (swa_slice.data_ptr() & 15) == 0
+                    and (swa_slice.stride(0) & 7) == 0
+                ):
+                    wave_deq_fn(
+                        token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
+                        swa_token_ids,
+                        None,
+                        swa_slice,
+                        cache.swa_page_size,
+                        is_fnuz,
+                    )
+                else:
+                    from lightop.kvcache import dsv4_dequantize_k_cache_paged_out
+                    dsv4_dequantize_k_cache_paged_out(
+                        token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
+                        swa_token_ids,
+                        swa_slice,
+                        cache.swa_page_size,
+                    )
         else:
             if compressed_slice is not None and not selected_topk:
                 dequantize_k_cache_paged(

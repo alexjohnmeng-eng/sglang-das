@@ -23,6 +23,7 @@ _VL_BIAS_TRIED = False
 _VL_BIAS_SCRATCH = {}
 _VL_FUSED_GATE_FN = None
 _VL_FUSED_GATE_TRIED = False
+_VL_GATE_HIST_SCRATCH = {}
 
 
 def _get_hcu_fused_vl_gate_fn():
@@ -87,6 +88,7 @@ def _postprocess_vision_topk(
     packed_topk=None,
     pre_staged_w4a8_buf=None,
     routes_pre_staged_flag=None,
+    precomputed_hist=None,
 ):
     if is_cuda() and get_moe_a2a_backend().is_megamoe():
         weights, indices = _finish_vision_topk(
@@ -114,7 +116,16 @@ def _postprocess_vision_topk(
 
         lplb_solver = get_global_lplb_solver(moe.layer_id)
         if lplb_solver is not None:
-            log2phy_prob = lplb_solver.solve(indices, None)
+            if precomputed_hist is not None and hasattr(lplb_solver, "solve_from_counts"):
+                log2phy_prob = lplb_solver.solve_from_counts(
+                    precomputed_hist, zero_after_read=True
+                )
+                precomputed_hist = None
+            else:
+                if precomputed_hist is not None:
+                    precomputed_hist.zero_()
+                    precomputed_hist = None
+                log2phy_prob = lplb_solver.solve(indices, None)
             if log2phy_prob is not None:
                 info = expert_location_dispatch_info
                 staged = dispatch_load_aware_and_stage_topk6(
@@ -131,6 +142,8 @@ def _postprocess_vision_topk(
                     if routes_pre_staged_flag is not None:
                         routes_pre_staged_flag[0] = True
                     return StandardTopKOutput(weights, indices, logits)
+    if precomputed_hist is not None:
+        precomputed_hist.zero_()
     # Gate kernels already append global shared slots. EPLB only maps routed
     # experts; passing shared IDs to its table would index past the table.
     routed_count = config.top_k - num_shared
@@ -205,6 +218,27 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
             )
         )
     ):
+        hist_buf = None
+        if (
+            pre_staged_w4a8_buf is not None
+            and num_token_non_padded is None
+            and expert_location_dispatch_info is not None
+            and expert_location_dispatch_info.ep_dispatch_algorithm == "load_aware"
+            and not get_global_expert_distribution_recorder().recording
+            and not (is_cuda() and get_moe_a2a_backend().is_megamoe())
+        ):
+            from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
+            _solver = get_global_lplb_solver(moe.layer_id)
+            if (
+                _solver is not None
+                and hasattr(_solver, "solve_from_counts")
+                and getattr(_solver, "num_replicated", 0) > 0
+            ):
+                dev = logits.device
+                hist_buf = _VL_GATE_HIST_SCRATCH.get(dev)
+                if hist_buf is None:
+                    hist_buf = torch.zeros((384,), dtype=torch.int32, device=dev)
+                    _VL_GATE_HIST_SCRATCH[dev] = hist_buf
         weights, indices = fused_vl_gate(
             logits,
             moe.gate.e_score_correction_bias,
@@ -214,6 +248,8 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
             bool(config.renormalize and config.top_k > 1),
             float(config.routed_scaling_factor),
             bool(config.apply_routed_scaling_factor_on_output),
+            hist_buf,
+            False,
         )
         return _postprocess_vision_topk(
             moe,
@@ -224,6 +260,7 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
             expert_location_dispatch_info,
             pre_staged_w4a8_buf=pre_staged_w4a8_buf,
             routes_pre_staged_flag=routes_pre_staged_flag,
+            precomputed_hist=hist_buf,
         )
 
     # HCU lightop fast path: fused sqrtsoftplus gate with per-token 2D bias.

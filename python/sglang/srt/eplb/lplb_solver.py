@@ -558,3 +558,30 @@ class LoadAwareReplicaSolver:
             self.num_replicated,
             num_token_non_padded,
         )
+
+    def solve_from_counts(
+        self,
+        expert_counts: torch.Tensor,
+        *,
+        zero_after_read: bool = False,
+    ) -> torch.Tensor:
+        if self.num_replicated == 0:
+            if zero_after_read:
+                expert_counts.zero_()
+            return self._probabilities
+
+        from sglang.srt.eplb.load_aware_dispatch import (
+            build_load_aware_probabilities,
+        )
+
+        return build_load_aware_probabilities(
+            expert_counts,
+            self.num_valid_copies,
+            self.copy_ranks,
+            self.replicated_logical_ids,
+            self.replicated_candidate_ranks,
+            self.replicated_candidate_multiplicity,
+            self._probabilities,
+            self.num_replicated,
+            zero_after_read=zero_after_read,
+        )

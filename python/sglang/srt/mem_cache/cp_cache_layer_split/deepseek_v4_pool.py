@@ -1094,6 +1094,28 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         return (self._get_staging_buffer("swa"), selected, pool.page_size,
                 self._pool_num_pages(pool))
 
+    def get_flat_read_page_map(
+        self, layer_id: int, *, family: str
+    ) -> Optional[torch.Tensor]:
+        if family == "swa":
+            if self._swa_remapped_layer_id != layer_id:
+                return None
+            pool = self._swa_read_pool()
+            selected_cache = self._batch_active_pages["swa"]
+        else:
+            if self._extra_staging_layer_id != layer_id:
+                return None
+            ratio = self.compression_ratios[layer_id]
+            pool = self.kv_pools[ratio]
+            key = (
+                "extra_c4_page_table" if ratio == 4 else self._extra_family_name(ratio)
+            )
+            selected_cache = self._batch_active_pages[key]
+        if selected_cache.selected_pages is None:
+            return None
+        max_pages = self._pool_num_pages(pool)
+        return self._ensure_page_map(selected_cache, max_pages)
+
     def remap_flat_token_ids_for_read(self, layer_id: int, indices, *, family: str):
         """Map HCU sparse-prefill dequantization IDs into compact read pages.
 

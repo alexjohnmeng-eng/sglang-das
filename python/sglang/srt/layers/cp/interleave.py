@@ -379,8 +379,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
                 x, self.cp_size, physical_rank_len, local_logical_len, total_tokens
             )
 
-        padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
-        padded_x[:local_logical_len] = x[:local_logical_len]
+        if local_logical_len == physical_rank_len and x.shape[0] == physical_rank_len:
+            padded_x = x if x.is_contiguous() else x.contiguous()
+        else:
+            padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
+            padded_x[:local_logical_len] = x[:local_logical_len]
 
         actual = metadata.per_rank_actual_token
         equal_full = (

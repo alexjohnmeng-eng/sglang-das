@@ -280,6 +280,23 @@ def apply_rotary_emb_flat_kernel(
 # The env var SGLANG_ROPE_BATCHED=1 still works as an override.
 _USE_BATCHED_ROPE: bool = False
 
+_HIP_ROPE_FLAT_FN = None
+_HIP_ROPE_FLAT_TRIED = False
+
+
+def _get_hip_rope_flat_fn():
+    global _HIP_ROPE_FLAT_FN, _HIP_ROPE_FLAT_TRIED
+    if not _HIP_ROPE_FLAT_TRIED:
+        _HIP_ROPE_FLAT_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_HIP_ROPE_FLAT", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _HIP_ROPE_FLAT_FN = getattr(w4a8_ext, "rope_flat_d64_hip", None)
+            except Exception:
+                _HIP_ROPE_FLAT_FN = None
+    return _HIP_ROPE_FLAT_FN
+
 
 def set_batched_rope(enabled: bool = True) -> None:
     global _USE_BATCHED_ROPE
@@ -308,6 +325,30 @@ def apply_rotary_emb_triton(
         BLOCK_M = 32
         # 3D (attention-output / q-k rope): contiguous-load kernel.
         if is_3d:
+            if (
+                rope_dim == 64
+                and x.is_cuda
+                and x.dtype is torch.bfloat16
+                and x.stride(2) == 1
+                and (x.data_ptr() & 15) == 0
+                and (x.stride(1) & 7) == 0
+                and (x.stride(0) & 7) == 0
+                and freqs_real.is_cuda
+                and freqs_real.dtype is torch.float32
+                and freqs_real.stride(1) == 1
+                and (
+                    positions is None
+                    or (
+                        positions.is_cuda
+                        and positions.is_contiguous()
+                        and positions.dtype in (torch.int32, torch.int64)
+                    )
+                )
+            ):
+                hip_fn = _get_hip_rope_flat_fn()
+                if hip_fn is not None:
+                    hip_fn(x, freqs_real, positions, inverse)
+                    return x
             RD = max(triton.next_power_of_2(rope_dim), 2)
             # FLAT-row kernel: process (token, head) pairs flattened as
             # row = token*n_heads + head, BLOCK_ROWS consecutive rows per program.
