@@ -339,6 +339,22 @@ def _use_dsv41_compact_sparse_prefill_workspace(forward_batch: ForwardBatch) -> 
     )
 
 
+_HCU_SPARSE_MLA_S32_EXT = None
+_HCU_SPARSE_MLA_S32_TRIED = False
+
+
+def _get_hcu_sparse_mla_s32_ext():
+    global _HCU_SPARSE_MLA_S32_EXT, _HCU_SPARSE_MLA_S32_TRIED
+    if not _HCU_SPARSE_MLA_S32_TRIED:
+        _HCU_SPARSE_MLA_S32_TRIED = True
+        try:
+            from megamoe.dcu_megamoe_opt import sparse_mla_s32_ext
+            _HCU_SPARSE_MLA_S32_EXT = sparse_mla_s32_ext
+        except Exception:
+            _HCU_SPARSE_MLA_S32_EXT = None
+    return _HCU_SPARSE_MLA_S32_EXT
+
+
 def _should_use_sparse_prefill(
     q: torch.Tensor, forward_batch: ForwardBatch, *, allow_cp: bool = False
 ) -> bool:
@@ -6559,6 +6575,58 @@ class DeepseekV4AttnBackend(
             forward_batch=forward_batch,
         )
 
+    def will_use_hcu_sparse_prefill(
+        self,
+        num_tokens: int,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        if not _is_hcu or num_tokens <= 0:
+            return False
+        if self.mtp_enabled and forward_batch.forward_mode.is_idle():
+            return False
+        metadata = getattr(self, "forward_metadata", None)
+        if metadata is None or metadata.late_layer_tail is not None:
+            return False
+        core_attn_metadata = metadata.core_attn_metadata
+        if not isinstance(core_attn_metadata, DSV4AttnMetadata):
+            return False
+        if self.trtllm_attn:
+            return False
+        if not envs.SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA.get():
+            return False
+        if forward_batch.forward_mode.is_decode_or_idle() or (
+            forward_batch.forward_mode.is_target_verify()
+        ):
+            return False
+        if not forward_batch.forward_mode.is_prefill(include_draft_extend_v2=True):
+            return False
+        if not _request_window_allows_sparse_prefill(
+            self.token_to_kv_pool, forward_batch, core_attn_metadata
+        ):
+            return False
+        sparse_prefill_enabled = envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+        explicit_cp_override = (
+            envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.is_set() and sparse_prefill_enabled
+        )
+        if not (
+            not _is_sm120
+            and (
+                self.is_dsv41
+                or not dsa_use_prefill_cp(forward_batch)
+                or explicit_cp_override
+            )
+            and (num_tokens > _LARGE_INDEXER_QUERY_THRESHOLD or sparse_prefill_enabled)
+        ):
+            return False
+        remaining = getattr(
+            self,
+            "_hcu_encoder_sparse_validate_remaining",
+            _HCU_ENCODER_PREFILL_VALIDATION_STEPS,
+        )
+        if remaining > 0 and self.token_to_kv_pool.request_window is not None:
+            return False
+        return _get_hcu_sparse_mla_s32_ext() is not None
+
     def forward(self, q, k, v, layer, forward_batch, *args, **kwargs):
         result = self._forward_attention(q, k, v, layer, forward_batch, *args, **kwargs)
         window = self.token_to_kv_pool.request_window
@@ -6585,6 +6653,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        hcu_fused_woa: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -6896,6 +6965,7 @@ class DeepseekV4AttnBackend(
                         token_to_kv_pool=token_to_kv_pool,
                         core_attn_metadata=core_attn_metadata,
                         attn_sink=attn_sink,
+                        hcu_fused_woa=hcu_fused_woa,
                     )
                     # Optional bounded correctness audit, disabled by default.
                     # The budget must be exhausted during warmup, before timing.
@@ -6978,6 +7048,7 @@ class DeepseekV4AttnBackend(
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        hcu_fused_woa: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
@@ -7262,6 +7333,55 @@ class DeepseekV4AttnBackend(
                 attn_sink=attn_sink,
                 topk_length=combined_lens,
             )
+
+        if _is_hcu and cos_sin_cache is None:
+            s32_ext = _get_hcu_sparse_mla_s32_ext()
+            if hcu_fused_woa is not None:
+                if (
+                    s32_ext is None
+                    or q_flat.dtype is not torch.bfloat16
+                    or kv.dtype is not torch.bfloat16
+                    or q_flat.shape[1] != 64
+                    or q_flat.shape[2] != 512
+                    or kv.shape[-1] != 512
+                ):
+                    raise RuntimeError(
+                        f"hcu_fused_woa precondition failed: ext={s32_ext is not None} "
+                        f"q={tuple(q_flat.shape)}/{q_flat.dtype} kv={tuple(kv.shape)}/{kv.dtype}"
+                    )
+                freqs_real, pos_t = hcu_fused_woa
+                m_tok = q_flat.shape[0]
+                m_pad = ((m_tok + 255) // 256) * 256
+                q_gm, xs_gm = s32_ext.fused_qrope_woa(
+                    q_flat,
+                    kv,
+                    combined_indices.unsqueeze(1),
+                    self.softmax_scale,
+                    attn_sink,
+                    combined_lens,
+                    freqs_real,
+                    pos_t,
+                    m_pad,
+                )
+                return ("hcu_woa_prequant", q_gm, xs_gm, m_tok, q_flat.dtype)
+            if (
+                s32_ext is not None
+                and os.environ.get("SGLANG_HCU_SPARSE_MLA_S32", "1") == "1"
+                and q_flat.dtype is torch.bfloat16
+                and kv.dtype is torch.bfloat16
+                and q_flat.shape[1] > 0
+                and (q_flat.shape[1] % 64) == 0
+                and q_flat.shape[2] == 512
+                and kv.shape[-1] == 512
+            ):
+                return s32_ext.bf16_nolse(
+                    q_flat,
+                    kv,
+                    combined_indices.unsqueeze(1),
+                    self.softmax_scale,
+                    attn_sink,
+                    combined_lens,
+                )
 
         o, _, _ = flash_mla_sparse_fwd(
             q=q_flat,

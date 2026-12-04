@@ -1802,12 +1802,16 @@ class MQALayer(MqaAttentionBase):
         q: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        skip_q_rope: bool = False,
     ) -> torch.Tensor:
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
             return q
         if not self.q_head_norm:
+            if skip_q_rope and q_out is None:
+                return q
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
@@ -2284,6 +2288,7 @@ class MQALayer(MqaAttentionBase):
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
         overlap_layer_split_prefetch: bool = False,
+        skip_q_rope: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
@@ -2359,6 +2364,7 @@ class MQALayer(MqaAttentionBase):
         # The indexer's wq_b reuses the fp8 quant of the normed q_lora made here.
         q_lora_quant = None
         if do_fused_qk_norm_rope:
+            assert not skip_q_rope, "skip_q_rope requires unfused prepare path"
             if _is_gfx95_supported or _is_gfx1250_supported:
                 q_for_wqb, q_lora = _fused_rmsnorm_fp8_quant(
                     q_lora,
@@ -2561,7 +2567,7 @@ class MQALayer(MqaAttentionBase):
                 _hcu_overlap_wqb_ev_start.record(torch.cuda.current_stream())
                 q = None
             elif not overlap_layer_split_prefetch:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                q = self._compute_q_b(q_for_wqb, positions, q_out, skip_q_rope=skip_q_rope)
                 fuse_q_rope = False
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
@@ -2642,7 +2648,7 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.record_stream(_hcu_overlap_wqb_stream)
             with torch.cuda.stream(_hcu_overlap_wqb_stream):
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                q = self._compute_q_b(q_for_wqb, positions, q_out, skip_q_rope=skip_q_rope)
             _hcu_overlap_wqb_ev_done.record(_hcu_overlap_wqb_stream)
 
         if self.compress_ratio in (1, 2) and (
@@ -2715,7 +2721,7 @@ class MQALayer(MqaAttentionBase):
             maybe_prefetch_cp_kv_swa(pool, self.layer_id, forward_batch)
             maybe_prefetch_cp_kv_extra(pool, self.layer_id, forward_batch)
             if _hcu_overlap_wqb_stream is None:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                q = self._compute_q_b(q_for_wqb, positions, q_out, skip_q_rope=skip_q_rope)
 
         if _hcu_overlap_wqb_ev_done is not None:
             _cur_s = torch.cuda.current_stream()
@@ -2909,6 +2915,7 @@ class MQALayer(MqaAttentionBase):
             and not is_in_breakable_cuda_graph()
         )
 
+        can_fuse_hcu_mla_woa = False
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -2951,6 +2958,46 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
+            can_fuse_hcu_mla_woa = False
+            if (
+                _is_hcu
+                and not _is_gfx95_supported
+                and os.environ.get("SGLANG_HCU_SPARSE_MLA_FUSED_WOA", "1") == "1"
+                and not unified
+                and not self.use_mega_attention
+                and not self.q_head_norm
+                and not (not layer_split_prefill and self.use_fused_qk_norm_rope)
+                and not is_in_breakable_cuda_graph()
+                and not get_is_capture_mode()
+                and q_out is None
+                and q_padded is None
+                and tp_slice == slice(None)
+                and self.wo_a_int8
+                and not self.wo_a_fp8
+                and not self.use_fused_wo_a
+                and self.n_local_heads == 64
+                and self.head_dim == 512
+                and self.qk_rope_head_dim == 64
+                and self.n_local_groups == 8
+                and self.o_lora_rank == 1024
+                and 0 < x.shape[0] <= 4096
+                and x.dtype is torch.bfloat16
+                and hasattr(attn_backend, "will_use_hcu_sparse_prefill")
+                and attn_backend.will_use_hcu_sparse_prefill(x.shape[0], forward_batch)
+            ):
+                from sglang.kernels.ops.gemm.woa_int8 import can_use_woa_marlin_prequant
+
+                can_fuse_hcu_mla_woa = can_use_woa_marlin_prequant(
+                    x.shape[0],
+                    x.dtype,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale,
+                    self.freqs_cis,
+                    positions,
+                    self.n_local_groups,
+                    self.o_lora_rank,
+                    self.qk_rope_head_dim,
+                )
             q, kv = self._forward_prepare(
                 x,
                 positions,
@@ -2962,6 +3009,7 @@ class MQALayer(MqaAttentionBase):
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
                 overlap_layer_split_prefetch=overlap_layer_split_prefetch,
+                skip_q_rope=can_fuse_hcu_mla_woa,
             )
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
@@ -3052,6 +3100,16 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
+                hcu_fused_woa = None
+                if can_fuse_hcu_mla_woa:
+                    assert inv_rope is None
+                    freqs_real = getattr(self, "_freqs_real_flat", None)
+                    if freqs_real is None:
+                        freqs_real = torch.view_as_real(self.freqs_cis).flatten(-2)
+                        if not freqs_real.is_contiguous():
+                            freqs_real = freqs_real.contiguous()
+                        self._freqs_real_flat = freqs_real
+                    hcu_fused_woa = (freqs_real, positions)
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -3063,7 +3121,32 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     # HIP only, for the same reason as rope_kwargs above
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    **({} if hcu_fused_woa is None else {"hcu_fused_woa": hcu_fused_woa}),
                 )
+            if isinstance(o, tuple) and len(o) == 5 and o[0] == "hcu_woa_prequant":
+                _, q_gm, xs_gm, m_tok, o_dtype = o
+                from sglang.kernels.ops.gemm.woa_int8 import woa_marlin_asm_prequant
+
+                _wo_b_prequant = False
+                if (
+                    os.environ.get("SGLANG_DSV41_WOA_PREQUANT_WOB", "1") == "1"
+                    and getattr(self.wo_b, "input_is_parallel", False)
+                ):
+                    _qm = getattr(self.wo_b, "quant_method", None)
+                    if _qm is not None:
+                        if not getattr(_qm, "supports_prequantized_input", False) and hasattr(_qm, "enable_prequantized_input"):
+                            _qm.enable_prequantized_input(self.wo_b)
+                        _wo_b_prequant = bool(getattr(_qm, "supports_prequantized_input", False))
+                o = woa_marlin_asm_prequant(
+                    q_gm,
+                    xs_gm,
+                    m_tok,
+                    o_dtype,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale,
+                    prequant_out=_wo_b_prequant,
+                )
+                return self._project_wo_b(o, defer_all_reduce)
             o = o[:, tp_slice, :]
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)

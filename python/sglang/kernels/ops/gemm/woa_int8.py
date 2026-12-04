@@ -237,6 +237,75 @@ def woa_marlin_asm(x, weight, weight_scale):
             out_mg.copy_(out_gm[:, :m, :].transpose(0, 1))
         return out_mg
 
+def can_use_woa_marlin_prequant(
+    m, dtype, weight, weight_scale, freqs_cis, positions, groups, rank, rope_dim, output_dtype=None
+):
+    if (
+        os.environ.get("SGLANG_DSV41_WOA_INT8_FUSED", "0") != "1"
+        or os.environ.get("SGLANG_DSV41_WOA_ROPE_INT8_FUSED", "1") != "1"
+        or os.environ.get("SGLANG_DSV41_WOA_MARLIN_ASM", "0") != "1"
+        or os.environ.get("SGLANG_DSV41_INT8_M_TILE", "0") != "2048"
+    ):
+        return False
+    _, fn_t, _ = _get_woa_gm_fns()
+    if fn_t is None:
+        return False
+    return (
+        dtype is torch.bfloat16
+        and 1 <= m <= 4096
+        and groups == 8 and rank == 1024 and rope_dim == 64
+        and output_dtype in (None, torch.bfloat16)
+        and freqs_cis is not None and freqs_cis.is_cuda
+        and freqs_cis.dtype is torch.complex64 and freqs_cis.ndim == 2
+        and freqs_cis.shape[1] == 32 and freqs_cis.is_contiguous()
+        and positions is not None and positions.is_cuda
+        and positions.ndim == 1 and positions.shape[0] == m
+        and positions.dtype in (torch.int32, torch.int64) and positions.is_contiguous()
+        and weight.is_cuda and weight.dtype is torch.int8
+        and weight.shape == (8192, 4096) and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+        and weight_scale.device == weight.device and weight_scale.dtype is torch.float32
+        and weight_scale.shape == (8192, 1) and weight_scale.is_contiguous()
+        and not any(t.requires_grad for t in (weight, weight_scale))
+        and not torch.cuda.is_current_stream_capturing()
+        and _gfx936(weight.device)
+    )
+
+
+def woa_marlin_asm_prequant(
+    q_gm, xs_gm, m, dtype, weight, weight_scale, *, prequant_out: bool = False
+):
+    """Run Marlin-packed grouped W8A8 ASM directly on pre-quantized [8, m_pad, 4096] inputs."""
+    from lightop import gemmopt
+    _, fn_t, fn_tq = _get_woa_gm_fns()
+    if fn_t is None:
+        raise RuntimeError("w4a8_ext.transpose_gm_to_mg_d1024 is unavailable")
+    with torch.cuda.device(q_gm.device):
+        if m == 0:
+            return torch.empty((0, 8, 1024), device=q_gm.device, dtype=dtype)
+        m_pad = q_gm.shape[1]
+        w_m = _get_woa_marlin_weight(weight)
+        sw = weight_scale.view(8, 1024)
+        out_gm = torch.empty((8, m_pad, 1024), device=q_gm.device, dtype=dtype)
+        m_ind = _get_woa_m_indices(q_gm.device, m_pad)
+        gemmopt.m_grouped_w8a8_gemm_nt_contig_asm(
+            (q_gm.view(8 * m_pad, 4096), xs_gm.view(8 * m_pad)),
+            (w_m, sw),
+            out_gm.view(8 * m_pad, 1024),
+            m_ind,
+            {"MODE": 1000},
+        )
+        if prequant_out and fn_tq is not None:
+            from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+            q_out = torch.empty((m, 8192), device=q_gm.device, dtype=torch.int8)
+            s_out = torch.empty((m, 1), device=q_gm.device, dtype=torch.float32)
+            fn_tq(out_gm, q_out, s_out)
+            return Int8PerTokenInput(x=out_gm.view(-1, 8192)[:m], q=q_out, scale=s_out)
+        out_mg = torch.empty((m, 8, 1024), device=q_gm.device, dtype=dtype)
+        fn_t(out_gm, out_mg)
+        return out_mg
+
+
 def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions, *, prequant_out: bool = False):
     if os.environ.get("SGLANG_DSV41_WOA_MARLIN_ASM", "0") == "1":
         fn_q, fn_t, fn_tq = _get_woa_gm_fns()
