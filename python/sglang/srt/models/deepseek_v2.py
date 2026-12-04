@@ -617,6 +617,7 @@ class MoEGate(nn.Module):
         hidden_states,
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
+        allow_bf16_output: bool = False,
     ):
         if self.weight.dtype == torch.float32:
             return F.linear(hidden_states.float(), self.weight)
@@ -650,6 +651,16 @@ class MoEGate(nn.Module):
                 out_dtype=torch.float32,
                 max_m=self.tiny_router_gemm_max_tokens,
             )
+        elif (
+            allow_bf16_output
+            and _is_hcu
+            and self.is_deepseek_v4
+        ):
+            from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32, linear_bf16_hcu
+
+            logits = linear_bf16_hcu(hidden_states, self.weight)
+            if logits is None:
+                logits = linear_bf16_fp32(hidden_states, self.weight)
         elif (
             _is_hcu
             and self.is_deepseek_v4

@@ -402,6 +402,12 @@ def linear_bf16_hcu(x: torch.Tensor, y: torch.Tensor) -> Optional[torch.Tensor]:
         return None
     if _linear_bf16_fp32_algo == "cublas" and not _use_aiter:
         return torch.mm(x, y.t(), out_dtype=x.dtype)
+    if (
+        _linear_bf16_fp32_algo == "auto"
+        and y.dim() == 2
+        and int(y.shape[0]) not in (256, 512, 1024, 2048)
+    ):
+        return torch.mm(x, y.t(), out_dtype=x.dtype)
     if _linear_bf16_fp32_algo == "aiter" or _use_aiter:
         tgemm = _get_aiter_tgemm()
         if tgemm is not None:

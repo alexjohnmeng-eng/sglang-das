@@ -21,6 +21,24 @@ from sglang.srt.utils import is_cuda, is_hcu
 _VL_BIAS_FN = None
 _VL_BIAS_TRIED = False
 _VL_BIAS_SCRATCH = {}
+_VL_FUSED_GATE_FN = None
+_VL_FUSED_GATE_TRIED = False
+
+
+def _get_hcu_fused_vl_gate_fn():
+    global _VL_FUSED_GATE_FN, _VL_FUSED_GATE_TRIED
+    if not _VL_FUSED_GATE_TRIED:
+        _VL_FUSED_GATE_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_FUSED_VL_SQRTSOFTPLUS_GATE", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _VL_FUSED_GATE_FN = getattr(
+                    w4a8_ext, "moe_fused_gate_sqrtsoftplus_vl_384_topk6", None
+                )
+            except Exception:
+                _VL_FUSED_GATE_FN = None
+    return _VL_FUSED_GATE_FN
 
 
 def _select_vl_bias_hcu(input_ids, image_token_id, bias_text, bias_vl):
@@ -67,6 +85,8 @@ def _postprocess_vision_topk(
     num_token_non_padded,
     expert_location_dispatch_info,
     packed_topk=None,
+    pre_staged_w4a8_buf=None,
+    routes_pre_staged_flag=None,
 ):
     if is_cuda() and get_moe_a2a_backend().is_megamoe():
         weights, indices = _finish_vision_topk(
@@ -76,6 +96,41 @@ def _postprocess_vision_topk(
         return StandardTopKOutput(weights, indices, logits)
     config = moe.topk.topk_config
     num_shared = config.num_fused_shared_experts
+    if (
+        pre_staged_w4a8_buf is not None
+        and is_hcu()
+        and num_shared == 0
+        and config.top_k == 6
+        and num_token_non_padded is None
+        and expert_location_dispatch_info is not None
+        and expert_location_dispatch_info.ep_dispatch_algorithm == "load_aware"
+        and not get_global_expert_distribution_recorder().recording
+    ):
+        from sglang.srt.layers.moe.topk import capture_routed_experts_if_allowed
+        from sglang.srt.eplb.load_aware_dispatch import (
+            dispatch_load_aware_and_stage_topk6,
+        )
+        from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
+
+        lplb_solver = get_global_lplb_solver(moe.layer_id)
+        if lplb_solver is not None:
+            log2phy_prob = lplb_solver.solve(indices, None)
+            if log2phy_prob is not None:
+                info = expert_location_dispatch_info
+                staged = dispatch_load_aware_and_stage_topk6(
+                    indices,
+                    weights,
+                    log2phy_prob,
+                    info.partial_logical_to_all_physical_map[:, : log2phy_prob.shape[1]],
+                    pre_staged_w4a8_buf.topk_idx,
+                    pre_staged_w4a8_buf.topk_weights,
+                    seed=0x5EED + info.layer_id * 131 + info.source_rank * 8191,
+                )
+                if staged:
+                    capture_routed_experts_if_allowed(config, moe.layer_id, indices)
+                    if routes_pre_staged_flag is not None:
+                        routes_pre_staged_flag[0] = True
+                    return StandardTopKOutput(weights, indices, logits)
     # Gate kernels already append global shared slots. EPLB only maps routed
     # experts; passing shared IDs to its table would index past the table.
     routed_count = config.top_k - num_shared
@@ -117,7 +172,7 @@ def _postprocess_vision_topk(
     return StandardTopKOutput(weights, indices, logits)
 
 
-def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_location_dispatch_info=None):
+def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_location_dispatch_info=None, pre_staged_w4a8_buf=None, routes_pre_staged_flag=None):
     config = moe.topk.topk_config
     num_fused_shared_experts = config.num_fused_shared_experts
     if num_fused_shared_experts and not (is_cuda() and get_moe_a2a_backend().is_megamoe()):
@@ -127,6 +182,49 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
         )
     if expert_location_dispatch_info is None and not moe.is_nextn:
         expert_location_dispatch_info = ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
+
+    fused_vl_gate = _get_hcu_fused_vl_gate_fn() if is_hcu() else None
+    if (
+        fused_vl_gate is not None
+        and _use_lightop_sqrtsoftplus_v41_gate
+        and logits.dtype in (torch.bfloat16, torch.float32)
+        and logits.is_contiguous()
+        and logits.dim() == 2
+        and logits.size(1) == 384
+        and config.top_k == 6
+        and num_fused_shared_experts == 0
+        and config.routed_scaling_factor is not None
+        and config.routed_scaling_factor > 0.0
+        and moe.gate.e_score_correction_bias.dtype == torch.float32
+        and (
+            input_ids is None
+            or (
+                input_ids.ndim == 1
+                and input_ids.is_contiguous()
+                and moe.gate.e_score_correction_bias_vl.dtype == torch.float32
+            )
+        )
+    ):
+        weights, indices = fused_vl_gate(
+            logits,
+            moe.gate.e_score_correction_bias,
+            moe.gate.e_score_correction_bias_vl if input_ids is not None else None,
+            input_ids,
+            int(moe.config.image_token_id),
+            bool(config.renormalize and config.top_k > 1),
+            float(config.routed_scaling_factor),
+            bool(config.apply_routed_scaling_factor_on_output),
+        )
+        return _postprocess_vision_topk(
+            moe,
+            logits,
+            weights,
+            indices,
+            num_token_non_padded,
+            expert_location_dispatch_info,
+            pre_staged_w4a8_buf=pre_staged_w4a8_buf,
+            routes_pre_staged_flag=routes_pre_staged_flag,
+        )
 
     # HCU lightop fast path: fused sqrtsoftplus gate with per-token 2D bias.
     # _use_lightop_sqrtsoftplus_v41_gate already implies HCU; is_hcu() is an
@@ -179,6 +277,8 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
             indices,
             num_token_non_padded,
             expert_location_dispatch_info,
+            pre_staged_w4a8_buf=pre_staged_w4a8_buf,
+            routes_pre_staged_flag=routes_pre_staged_flag,
         )
 
     if is_cuda():

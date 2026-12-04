@@ -11,6 +11,37 @@ from sglang.srt.utils import is_hcu
 
 _is_hcu = is_hcu()
 
+_HCU_STAGING_FNS = None
+_HCU_STAGING_TRIED = False
+
+
+def _get_hcu_staging_fns():
+    global _HCU_STAGING_FNS, _HCU_STAGING_TRIED
+    if not _HCU_STAGING_TRIED:
+        _HCU_STAGING_TRIED = True
+        import os
+        if _is_hcu and os.environ.get("SGLANG_HCU_CACHE_STAGING_PAGE_MAP", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                b = getattr(w4a8_ext, "build_staging_page_map", None)
+                r = getattr(w4a8_ext, "remap_indices_with_page_map", None)
+                if b is not None and r is not None:
+                    _HCU_STAGING_FNS = (b, r)
+            except Exception:
+                _HCU_STAGING_FNS = None
+    return _HCU_STAGING_FNS
+
+
+def build_staging_page_map(
+    selected_pages: torch.Tensor,
+    max_pages: int,
+    static_selected_pages: bool = False,
+) -> Optional[torch.Tensor]:
+    fns = _get_hcu_staging_fns()
+    if fns is None or not selected_pages.is_cuda:
+        return None
+    return fns[0](selected_pages, int(max_pages), bool(static_selected_pages))
+
 
 @torch.compile(dynamic=True)
 def build_active_pages_mask(
@@ -87,8 +118,13 @@ def remap_indices_to_staging(
     page_size: int,
     max_pages: int,
     static_selected_pages: bool = False,
+    page_map: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if _is_hcu:
+        if page_map is not None:
+            fns = _get_hcu_staging_fns()
+            if fns is not None and indices.is_cuda:
+                return fns[1](indices, page_map, int(page_size))
         from lightop.attention import dsv41_remap_indices_to_staging
 
         return dsv41_remap_indices_to_staging(

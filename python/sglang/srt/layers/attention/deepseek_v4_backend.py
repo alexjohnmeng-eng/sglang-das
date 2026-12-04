@@ -3666,9 +3666,15 @@ class DeepseekV4AttnBackend(
         else:
             query_lens = extend_seq_lens.to(torch.int32)
         if cp_active:
-            # CP shards the query layout: the rank-local lens, not the global
-            # extend lens, are the rows this cache indexes.
-            num_local_queries = int(query_lens.sum())
+            # CP shards the query layout: compute the rank-local query count on
+            # the host to avoid a GPU->CPU sync (query_lens.sum()) at L0.
+            num_local_queries = sum(
+                interleave_rows_per_request(
+                    _as_int_list(extend_seq_lens_cpu),
+                    get_parallel().attn_cp_rank,
+                    get_parallel().attn_cp_size,
+                )
+            )
             assert num_qo_tokens >= num_local_queries, (
                 "DSV4 sparse prefill requires the rank-local query rows: "
                 f"allocated {num_qo_tokens}, but CP-local offsets cover "

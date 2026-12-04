@@ -389,6 +389,25 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
 _NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
 
+_STRIDED_KV_NORM_ROPE_FN = None
+_STRIDED_KV_NORM_ROPE_TRIED = False
+
+
+def _get_strided_kv_norm_rope_fn():
+    global _STRIDED_KV_NORM_ROPE_FN, _STRIDED_KV_NORM_ROPE_TRIED
+    if not _STRIDED_KV_NORM_ROPE_TRIED:
+        _STRIDED_KV_NORM_ROPE_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_STRIDED_KV_NORM_ROPE", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _STRIDED_KV_NORM_ROPE_FN = getattr(
+                    w4a8_ext, "kv_norm_rope_d512_strided", None
+                )
+            except Exception:
+                _STRIDED_KV_NORM_ROPE_FN = None
+    return _STRIDED_KV_NORM_ROPE_FN
+
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
     ("gate_up_proj", "up_proj", 1),
@@ -1873,6 +1892,34 @@ class MQALayer(MqaAttentionBase):
             kv = qkv_a[..., self.q_lora_rank :]
         else:
             kv, _ = self.wkv(x)
+        if (
+            _is_hcu
+            and kv.is_cuda
+            and kv.dim() == 2
+            and kv.shape[1] == 512
+            and kv.dtype == torch.bfloat16
+            and kv.stride(1) == 1
+            and (kv.stride(0) % 8 == 0)
+            and (kv.data_ptr() % 16 == 0)
+            and self.kv_norm.weight.data.dtype == torch.bfloat16
+            and positions.is_cuda
+            and positions.is_contiguous()
+        ):
+            fn = _get_strided_kv_norm_rope_fn()
+            if fn is not None:
+                freqs_real = getattr(self, "_freqs_real_flat", None)
+                if freqs_real is None:
+                    freqs_real = torch.view_as_real(self.freqs_cis).flatten(-2)
+                    if not freqs_real.is_contiguous():
+                        freqs_real = freqs_real.contiguous()
+                    self._freqs_real_flat = freqs_real
+                return fn(
+                    kv,
+                    self.kv_norm.weight.data,
+                    float(self.eps),
+                    freqs_real,
+                    positions,
+                )
         kv = kv.contiguous()
         fused_norm_rope_inplace(
             kv,

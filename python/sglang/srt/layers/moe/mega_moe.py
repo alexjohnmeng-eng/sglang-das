@@ -908,8 +908,25 @@ def _run_mega_routed(
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
+    routes_pre_staged_buf = None
     if num_tokens > 0:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+        has_vl_gate = (
+            not moe.is_hash
+            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+        )
+        allow_bf16_logits = (
+            _is_hcu
+            and has_vl_gate
+            and moe.num_fused_shared_experts == 0
+            and moe.config.num_experts_per_tok == 6
+            and moe.config.n_routed_experts == 384
+            and os.environ.get("SGLANG_HCU_FUSED_VL_SQRTSOFTPLUS_GATE", "1") == "1"
+        )
+        router_logits = moe.gate(
+            hidden_states,
+            forward_batch=forward_batch,
+            allow_bf16_output=allow_bf16_logits,
+        )
         topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
         num_token_non_padded = (
             forward_batch.moe_num_token_non_padded()
@@ -917,17 +934,19 @@ def _run_mega_routed(
             else None
         )
         dispatch_info = ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
-        if (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        ):
+        if has_vl_gate:
+            routes_pre_staged_flag = [False]
             topk_output = vision_topk(
                 moe,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=num_token_non_padded,
                 expert_location_dispatch_info=dispatch_info,
+                pre_staged_w4a8_buf=pre_staged_w4a8_buf,
+                routes_pre_staged_flag=routes_pre_staged_flag,
             )
+            if routes_pre_staged_flag[0]:
+                routes_pre_staged_buf = pre_staged_w4a8_buf
         else:
             topk_output = moe.topk(
                 hidden_states,
@@ -976,6 +995,22 @@ def _run_mega_routed(
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
         pre_staged_w4a8_buf=pre_staged_w4a8_buf,
+        routes_pre_staged_buf=routes_pre_staged_buf,
+        w4a8_active_capacity=(
+            max(num_tokens, max(forward_batch.attn_cp_metadata.per_rank_actual_token))
+            if (
+                _is_hcu
+                and is_dsa_enable_prefill_cp()
+                and forward_batch is not None
+                and getattr(forward_batch, "attn_cp_metadata", None) is not None
+                and getattr(forward_batch.attn_cp_metadata, "per_rank_actual_token", None)
+            )
+            else (
+                max(num_tokens, max(get_dp_global_num_tokens()))
+                if (_is_hcu and not is_dsa_enable_prefill_cp() and get_dp_global_num_tokens())
+                else None
+            )
+        ),
         fused_shared_out=fused_shared_out,
         launch_shared_hook=launch_shared_hook,
     )
@@ -997,6 +1032,8 @@ def run_mega_routed_experts(
     shared_l1_weights=None,
     shared_l2_weights=None,
     pre_staged_w4a8_buf=None,
+    routes_pre_staged_buf=None,
+    w4a8_active_capacity: Optional[int] = None,
     fused_shared_out: Optional[torch.Tensor] = None,
     launch_shared_hook=None,
 ) -> torch.Tensor:
@@ -1076,6 +1113,8 @@ def run_mega_routed_experts(
                 buf,
                 activation_clamp=activation_clamp,
                 x_pre_staged=(pre_staged_w4a8_buf is buf),
+                routes_pre_staged=(routes_pre_staged_buf is buf),
+                active_capacity=w4a8_active_capacity,
                 routed_scaling_factor=(routed_scaling_factor if fuse_post else 1.0),
                 shared_out=(fused_shared_out if fuse_post else None),
                 launch_shared_hook=(launch_shared_hook if fuse_post else None),
@@ -1337,6 +1376,8 @@ def _run_standalone_hcu_w4a8_mega_moe(
     *,
     activation_clamp=None,
     x_pre_staged: bool = False,
+    routes_pre_staged: bool = False,
+    active_capacity: Optional[int] = None,
     routed_scaling_factor: float = 1.0,
     shared_out: Optional[torch.Tensor] = None,
     launch_shared_hook=None,
@@ -1360,11 +1401,12 @@ def _run_standalone_hcu_w4a8_mega_moe(
                 qx, scale = per_token_quant_int8(hidden_states)
                 buf.x[:tokens].copy_(qx)
                 buf.x_sf[:tokens].copy_(scale.reshape(-1))
-        if hasattr(w4a8_ext, "stage_topk6_routes") and topk_weights.dtype == torch.float32:
-            w4a8_ext.stage_topk6_routes(topk_ids, topk_weights, buf.topk_idx, buf.topk_weights)
-        else:
-            buf.topk_idx[:tokens].copy_(topk_ids)
-            buf.topk_weights[:tokens].copy_(topk_weights)
+        if not routes_pre_staged:
+            if hasattr(w4a8_ext, "stage_topk6_routes") and topk_weights.dtype == torch.float32:
+                w4a8_ext.stage_topk6_routes(topk_ids, topk_weights, buf.topk_idx, buf.topk_weights)
+            else:
+                buf.topk_idx[:tokens].copy_(topk_ids)
+                buf.topk_weights[:tokens].copy_(topk_weights)
     y = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
     # Empty ranks still participate in routing and both peer-memory barriers.
     w4a8_mega_moe(
@@ -1377,6 +1419,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
         routed_scaling_factor=routed_scaling_factor,
         shared_out=shared_out,
         launch_shared_hook=launch_shared_hook,
+        active_capacity=active_capacity,
     )
     return y
 

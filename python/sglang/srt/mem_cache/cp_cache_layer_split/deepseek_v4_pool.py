@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.cp_cache_layer_split.staging import (
     StagingBufferManager,
     active_pages_for_indices,
     contiguous_request_page_capacity,
+    build_staging_page_map,
     remap_indices_to_staging,
     remap_page_table_to_staging,
     request_window_page_capacity,
@@ -56,6 +57,8 @@ class _BatchActivePages:
     selected_pages: Optional[torch.Tensor] = None
     remapped: Optional[torch.Tensor] = None
     static_selected_pages: bool = False
+    page_map: Optional[torch.Tensor] = None
+    page_map_source: Optional[torch.Tensor] = None
 
 
 class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
@@ -549,6 +552,25 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             cache.selected_pages = None
             cache.remapped = None
             cache.static_selected_pages = False
+            cache.page_map = None
+            cache.page_map_source = None
+
+    @staticmethod
+    def _ensure_page_map(
+        cache: _BatchActivePages, max_pages: int
+    ) -> Optional[torch.Tensor]:
+        if cache.selected_pages is None:
+            return None
+        if (
+            cache.page_map is None
+            or cache.page_map_source is not cache.selected_pages
+            or cache.page_map.numel() != max_pages
+        ):
+            cache.page_map = build_staging_page_map(
+                cache.selected_pages, max_pages, cache.static_selected_pages
+            )
+            cache.page_map_source = cache.selected_pages
+        return cache.page_map
 
     def _clear_swa_read_state(self) -> None:
         self._swa_remapped_indices: Optional[torch.Tensor] = None
@@ -670,6 +692,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 page_size,
                 max_pages,
                 static_selected_pages=swa_cache.static_selected_pages,
+                page_map=self._ensure_page_map(swa_cache, max_pages),
             )
         selected_pages = swa_cache.selected_pages
         staging = self._get_staging_buffer("swa")
@@ -713,7 +736,11 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 indices, page_size, max_pages
             )
             c128_cache.remapped = remap_indices_to_staging(
-                indices, c128_cache.selected_pages, page_size, max_pages
+                indices,
+                c128_cache.selected_pages,
+                page_size,
+                max_pages,
+                page_map=self._ensure_page_map(c128_cache, max_pages),
             )
         selected_pages = c128_cache.selected_pages
         staging = self._get_staging_buffer("extra_c128")
@@ -935,6 +962,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 pool.page_size,
                 max_pages,
                 static_selected_pages=selected_cache.static_selected_pages,
+                page_map=self._ensure_page_map(selected_cache, max_pages),
             )
             self._extra_remapped_layer_id = layer_id
 
@@ -1086,12 +1114,14 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             selected_cache = self._batch_active_pages[key]
         selected = selected_cache.selected_pages
         assert selected is not None
+        max_pages = self._pool_num_pages(pool)
         return remap_indices_to_staging(
             indices,
             selected,
             pool.page_size,
-            self._pool_num_pages(pool),
+            max_pages,
             static_selected_pages=selected_cache.static_selected_pages,
+            page_map=self._ensure_page_map(selected_cache, max_pages),
         )
 
     def set_swa_key_buffer(
@@ -1211,11 +1241,18 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             assert self._extra_page_table_selected_pages is not None
             assert self._extra_page_table_page_size is not None
             assert self._extra_page_table_max_pages is not None
+            c4_pt_cache = self._batch_active_pages["extra_c4_page_table"]
+            page_map = (
+                self._ensure_page_map(c4_pt_cache, self._extra_page_table_max_pages)
+                if c4_pt_cache.selected_pages is self._extra_page_table_selected_pages
+                else None
+            )
             return remap_indices_to_staging(
                 indices,
                 self._extra_page_table_selected_pages,
                 self._extra_page_table_page_size,
                 self._extra_page_table_max_pages,
+                page_map=page_map,
             )
         return indices
 

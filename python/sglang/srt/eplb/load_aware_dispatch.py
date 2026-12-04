@@ -451,6 +451,57 @@ def build_load_aware_probabilities(
     return probabilities
 
 
+_HIP_LOAD_AWARE_STAGE_FN = None
+_HIP_LOAD_AWARE_STAGE_TRIED = False
+
+
+def dispatch_load_aware_and_stage_topk6(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    probabilities: torch.Tensor,
+    logical_to_physical_map: torch.Tensor,
+    out_staged_ids: torch.Tensor,
+    out_staged_weights: torch.Tensor,
+    *,
+    seed: int,
+) -> bool:
+    global _HIP_LOAD_AWARE_STAGE_FN, _HIP_LOAD_AWARE_STAGE_TRIED
+    if not _HIP_LOAD_AWARE_STAGE_TRIED:
+        _HIP_LOAD_AWARE_STAGE_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_FUSED_LOAD_AWARE_STAGE", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _HIP_LOAD_AWARE_STAGE_FN = getattr(
+                    w4a8_ext, "dispatch_load_aware_and_stage_topk6_hip", None
+                )
+            except Exception:
+                _HIP_LOAD_AWARE_STAGE_FN = None
+    if (
+        _HIP_LOAD_AWARE_STAGE_FN is None
+        or not topk_ids.is_cuda
+        or topk_ids.ndim != 2
+        or topk_ids.shape[1] != 6
+        or not topk_ids.is_contiguous()
+        or not topk_weights.is_contiguous()
+        or topk_weights.dtype != torch.float32
+        or topk_ids.shape[0] > out_staged_ids.shape[0]
+        or logical_to_physical_map.stride(1) != 1
+        or probabilities.shape != logical_to_physical_map.shape
+    ):
+        return False
+    _HIP_LOAD_AWARE_STAGE_FN(
+        topk_ids,
+        topk_weights,
+        probabilities,
+        logical_to_physical_map,
+        out_staged_ids,
+        out_staged_weights,
+        int(seed & 0x7FFFFFFF),
+    )
+    return True
+
+
 def dispatch_load_aware(
     topk_ids: torch.Tensor,
     probabilities: torch.Tensor,

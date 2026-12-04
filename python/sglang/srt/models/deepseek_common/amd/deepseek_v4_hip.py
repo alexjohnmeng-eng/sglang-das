@@ -137,6 +137,26 @@ def use_fused_qk_norm_rope(attn) -> bool:
     return bool(envs.SGLANG_OPT_USE_FUSED_QK_NORM_ROPE.get() and attn.q_head_norm)
 
 
+_STRIDED_QNORM_INT8_FN = None
+_STRIDED_QNORM_INT8_TRIED = False
+
+
+def _get_strided_qnorm_int8_fn():
+    global _STRIDED_QNORM_INT8_FN, _STRIDED_QNORM_INT8_TRIED
+    if not _STRIDED_QNORM_INT8_TRIED:
+        _STRIDED_QNORM_INT8_TRIED = True
+        import os
+        if os.environ.get("SGLANG_HCU_STRIDED_QNORM_INT8", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                _STRIDED_QNORM_INT8_FN = getattr(
+                    w4a8_ext, "rmsnorm_quant_int8_d1280_strided", None
+                )
+            except Exception:
+                _STRIDED_QNORM_INT8_FN = None
+    return _STRIDED_QNORM_INT8_FN
+
+
 def q_norm_for_wq_b(attn, q_lora: torch.Tensor) -> Tuple[torch.Tensor, object]:
     """attn.q_norm(q_lora) as (the bf16 norm the indexer reads, the operand wq_b
     consumes); on the gfx950 32-block route the second is already on the fp8 grid, on
@@ -152,6 +172,25 @@ def q_norm_for_wq_b(attn, q_lora: torch.Tensor) -> Tuple[torch.Tensor, object]:
         if operand is not None:
             return q_lora, operand
     if attn.fused_rmsnorm_int8_operand:
+        if (
+            q_lora.is_cuda
+            and q_lora.dim() == 2
+            and q_lora.shape[1] == 1280
+            and q_lora.dtype == torch.bfloat16
+            and q_lora.stride(1) == 1
+            and (q_lora.stride(0) % 4 == 0)
+            and (q_lora.data_ptr() % 8 == 0)
+            and attn.q_norm.weight.dtype == torch.bfloat16
+        ):
+            fn = _get_strided_qnorm_int8_fn()
+            if fn is not None:
+                from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+
+                with record_function("dsv4_qnorm_int8_strided"):
+                    y_bf16, q_i8, scale_f32 = fn(
+                        q_lora, attn.q_norm.weight, float(attn.q_norm.variance_epsilon)
+                    )
+                return y_bf16, Int8PerTokenInput(x=y_bf16, q=q_i8, scale=scale_f32)
         q_lora = q_lora.contiguous()
         with record_function("dsv4_qnorm_int8_fused"):
             operand = rms_norm_int8_operand(q_lora, attn.q_norm)
