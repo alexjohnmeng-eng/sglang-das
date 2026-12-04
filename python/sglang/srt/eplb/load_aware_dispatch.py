@@ -251,6 +251,7 @@ def _dispatch_load_aware_kernel(
     output_ptr,
     num_elements,
     seed,
+    map_row_stride: tl.constexpr,
     max_copies: tl.constexpr,
     BLOCK_COPIES: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -267,7 +268,7 @@ def _dispatch_load_aware_kernel(
         other=0.0,
     )
     physical_ids = tl.load(
-        logical_to_physical_ptr + row_offsets,
+        logical_to_physical_ptr + logical_ids[:, None] * map_row_stride + copy_offsets[None, :],
         mask=mask[:, None] & copy_mask,
         other=-1,
     ).to(tl.int32)
@@ -296,6 +297,7 @@ def count_logical_experts(
         raise ValueError(f"topk_ids must be 2-D, got {tuple(topk_ids.shape)}")
     if counts.dtype != torch.float32 or counts.ndim != 1:
         raise ValueError("counts must be a 1-D float32 tensor")
+    topk_ids = topk_ids.contiguous()
     counts.zero_()
     num_elements = topk_ids.numel()
     if num_elements == 0:
@@ -369,6 +371,7 @@ def dispatch_load_aware(
             "load-aware probability/map shape mismatch: "
             f"{tuple(probabilities.shape)} vs {tuple(logical_to_physical_map.shape)}"
         )
+    topk_ids = topk_ids.contiguous()
     output = torch.empty_like(topk_ids)
     num_elements = topk_ids.numel()
     if num_elements == 0:
@@ -382,6 +385,7 @@ def dispatch_load_aware(
         output,
         num_elements,
         seed=seed & 0x7FFFFFFF,
+        map_row_stride=logical_to_physical_map.stride(0),
         max_copies=max_copies,
         BLOCK_COPIES=_next_power_of_2(max_copies),
         BLOCK=block,

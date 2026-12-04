@@ -153,10 +153,7 @@ def init_lplb_solvers(*, model_config: ModelConfig) -> None:
             replica_map = metadata.logical_to_all_physical_map[lid]
             static_probabilities = static_mass[lid][replica_map.clamp_min(0).long()]
             static_probabilities = static_probabilities * (replica_map >= 0)
-        solver_cls = (
-            LoadAwareReplicaSolver if dispatch_algorithm == "load_aware" else LPLBSolver
-        )
-        solver = solver_cls(
+        solver_args = dict(
             phy2log=metadata.physical_to_logical_map[lid],
             log2phy=metadata.logical_to_all_physical_map[lid],
             num_gpus=metadata.ep_size,
@@ -164,9 +161,15 @@ def init_lplb_solvers(*, model_config: ModelConfig) -> None:
             logical_to_all_physical_map_num_valid=(
                 metadata.logical_to_all_physical_map_num_valid[lid]
             ),
-            static_probabilities=static_probabilities,
-            static_max_copies=static_max_copies,
         )
+        if dispatch_algorithm == "load_aware":
+            solver = LoadAwareReplicaSolver(**solver_args)
+        else:
+            solver = LPLBSolver(
+                **solver_args,
+                static_probabilities=static_probabilities,
+                static_max_copies=static_max_copies,
+            )
         set_global_lplb_solver(lid, solver)
     logger.info(
         "Initialized %s replica-dispatch solvers for %d layers",

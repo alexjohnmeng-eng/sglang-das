@@ -453,10 +453,8 @@ class LoadAwareReplicaSolver:
                 f"{num_gpus} ranks."
             )
         self.num_logical = log2phy.shape[0]
-        self.max_copies = log2phy.shape[1]
         self.num_gpus = num_gpus
         self.ep_group = ep_group
-        self.logical_to_all_physical_map = log2phy.contiguous()
         self.num_valid_copies = (
             (
                 logical_to_all_physical_map_num_valid
@@ -466,6 +464,10 @@ class LoadAwareReplicaSolver:
             .to(torch.int32)
             .contiguous()
         )
+        valid_copies_cpu = self.num_valid_copies.cpu()
+        self.max_copies = int(valid_copies_cpu.max().item())
+        log2phy = log2phy[:, : self.max_copies].contiguous()
+        self.logical_to_all_physical_map = log2phy
 
         physical_per_rank = phy2log.numel() // num_gpus
         self.copy_ranks = (
@@ -478,7 +480,7 @@ class LoadAwareReplicaSolver:
             .contiguous()
         )
 
-        replicated_ids_cpu = torch.nonzero(self.num_valid_copies.cpu() > 1).flatten()
+        replicated_ids_cpu = torch.nonzero(valid_copies_cpu > 1).flatten()
         self.num_replicated = int(replicated_ids_cpu.numel())
         if self.num_replicated == 0:
             # Solver objects are initialized for every model layer, including
@@ -511,10 +513,9 @@ class LoadAwareReplicaSolver:
         )
         candidate_multiplicity = torch.zeros_like(candidate_ranks)
         copy_ranks_cpu = self.copy_ranks.cpu()
-        num_valid_cpu = self.num_valid_copies.cpu()
         for replicated_index, logical_id_tensor in enumerate(replicated_ids_cpu):
             logical_id = int(logical_id_tensor)
-            ranks = copy_ranks_cpu[logical_id, : int(num_valid_cpu[logical_id])]
+            ranks = copy_ranks_cpu[logical_id, : int(valid_copies_cpu[logical_id])]
             unique_ranks, multiplicity = torch.unique(
                 ranks, sorted=True, return_counts=True
             )

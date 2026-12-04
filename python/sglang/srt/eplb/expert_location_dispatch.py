@@ -109,7 +109,7 @@ def topk_ids_logical_to_physical(
             return dispatch_load_aware(
                 topk_ids,
                 log2phy_prob,
-                info.partial_logical_to_all_physical_map,
+                info.partial_logical_to_all_physical_map[:, : log2phy_prob.shape[1]],
                 seed=0x5EED + info.layer_id * 131 + info.source_rank * 8191,
             )
         return _topk_ids_logical_to_physical_probability(topk_ids, info, log2phy_prob)
