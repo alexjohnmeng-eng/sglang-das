@@ -1339,10 +1339,19 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
                 requires_grad=False,
             ),
         )
-    for name in ("w13_weight_scale", "w2_weight_scale"):
+    _dg_modes = {"1002", "1006"}
+    _mode_envs = (
+        ("w13_weight_scale", "MEGAMOE_W4A8_MODE_1"),
+        ("w2_weight_scale", "MEGAMOE_W4A8_MODE_2"),
+    )
+    for name, env_key in _mode_envs:
         scale = getattr(experts, name)
+        # deepgemm contiguous HIPC modes (1002/1006) apply x16 internally,
+        # whereas w4a8_ext expects pre-multiplied true scales.
+        scale_mul = 1.0 if os.environ.get(env_key, "").strip() in _dg_modes else 16.0
+        scale_data = scale.data if scale_mul == 1.0 else (scale.data * scale_mul)
         setattr(
-            experts, name, torch.nn.Parameter(scale.data * 16.0, requires_grad=False)
+            experts, name, torch.nn.Parameter(scale_data, requires_grad=False)
         )
     experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
     experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
