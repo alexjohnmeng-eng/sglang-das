@@ -2940,8 +2940,8 @@ class _MegaMhcGfx936Backend:
             hc_mult == 4
             and x.shape[1] == 5120
             and fn_packed is not None
-            and fn_packed.dtype == torch.int64
-            and fn_packed.numel() == 327680
+            and fn_packed.dtype == torch.bfloat16
+            and fn_packed.numel() == 48 * 20480
         ):
             self._ext.mega_mhc_gfx936(
                 x.contiguous(),
@@ -3015,7 +3015,6 @@ def hcu_mega_mhc_backend():
                     if callable(getattr(w4a8_ext, "mega_mhc_gfx936", None)) and callable(
                         getattr(w4a8_ext, "mhc_prepare_fn_gfx936", None)
                     ):
-                        os.environ.setdefault("MHC_GFX936_MODE", "1")
                         _HCU_MEGA_MHC_BACKEND_CACHE = _MegaMhcGfx936Backend(
                             w4a8_ext, deepgemm
                         )

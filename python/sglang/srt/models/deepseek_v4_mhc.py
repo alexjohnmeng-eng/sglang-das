@@ -365,12 +365,12 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         and x_flat.is_cuda
         and x_flat.dtype == torch.bfloat16
         and x_flat.is_contiguous()
-        and x_flat.shape[0] >= 256
         and x_flat.shape[1] == 20480
         and cfg.mult == 4
         and hc.fn_packed is not None
-        and hc.fn_packed.dtype == torch.int64
-        and hc.fn_packed.numel() == 327680
+        and x_flat.shape[0] > 0
+        and hc.fn_packed.dtype == torch.bfloat16
+        and hc.fn_packed.numel() == 48 * 20480
         and not is_batch_invariant_mode_enabled()
     ):
         from sglang.kernels.ops.layernorm.mhc import hcu_mhc_mix_stats_gfx936

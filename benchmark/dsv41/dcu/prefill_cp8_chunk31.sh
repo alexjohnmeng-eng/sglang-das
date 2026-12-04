@@ -12,7 +12,6 @@ export EP_DISPATCH_ALGORITHM=load_aware
 export INIT_EXPERT_LOCATION="$PROJECT_DIR/profiles/eplb_real64k_red16.json"
 export EXTRA_PREFILL_ARGS="--swa-full-tokens-ratio 0.055 --max-total-tokens 2341632"
 export PREFILL_SRC="$PROJECT_DIR/optlibs/megamoe_src:$repo_root/python"
-export MHC_GFX936_MODE=10
 export SGLANG_DSV41_WOA_MARLIN_ASM=1
 export MEGAMOE_W4A8_SCATTER_QUANT=1
 export MEGAMOE_W4A8_SCATTER_MODE=0
