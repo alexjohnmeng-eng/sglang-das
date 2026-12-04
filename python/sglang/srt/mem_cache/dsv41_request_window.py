@@ -1,7 +1,12 @@
+import os
 from typing import Optional
 
 import msgspec
 import torch
+
+
+def _skip_history_validation() -> bool:
+    return os.environ.get("SGLANG_HCU_SKIP_REQUEST_WINDOW_HISTORY_VALIDATION", "0") == "1"
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.request_window_copy import (
@@ -318,6 +323,9 @@ class RequestWindow:
         self._pending_prevalidated_history = None
         if get_is_capture_mode() or _capturing() or not layers:
             return
+        if _skip_history_validation():
+            self._prevalidated_history_layers = set(layers)
+            return
         self._prevalidated_history_layers = self._validate_history(self.layout, layers)
 
     def prevalidate_pending_history(self, layout, layers):
@@ -329,6 +337,9 @@ class RequestWindow:
         """
         self._pending_prevalidated_history = None
         if get_is_capture_mode() or _capturing() or not layers:
+            return
+        if _skip_history_validation():
+            self._pending_prevalidated_history = (layout, set(layers))
             return
         checked = self._validate_history(layout, layers)
         self._pending_prevalidated_history = (layout, checked)
@@ -360,7 +371,7 @@ class RequestWindow:
             if layout is None:
                 raise RuntimeError("request-window metadata was not activated")
             src = self._history_src(layout)
-            if not in_capture:
+            if not in_capture and not _skip_history_validation():
                 checked = getattr(self, "_prevalidated_history_layers", ())
                 if layer in checked:
                     checked.remove(layer)

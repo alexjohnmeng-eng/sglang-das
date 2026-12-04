@@ -32,6 +32,7 @@ from typing import (
 )
 
 import msgspec
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -1677,6 +1678,7 @@ class DeepseekV4AttnBackend(
         )
         # The model switches onto this metadata in enter_late_layer_tail.
         self.tail_forward_metadata: Optional[DSV4Metadata] = None
+        self._tail_built_for_hcu_cp: bool = False
         # Set by write_tail_source_kv until exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
         # Prefill CUDA graph tail block (bounded replay inside the graph): row
@@ -1960,6 +1962,7 @@ class DeepseekV4AttnBackend(
         swa_replay_start: Optional[torch.Tensor] = None,
         cp_metadata: Optional[InterleaveContextParallelMetadata] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        defer_hcu_cp_reindex: bool = False,
     ) -> DSV4Metadata:
         padded_num_tokens = out_cache_loc.shape[0]
         # An explicit layout (decoder SWA tail) is CP too: HCU's legacy prefill CP
@@ -2022,6 +2025,7 @@ class DeepseekV4AttnBackend(
                 else len(extend_seq_lens_cpu)
             ),
             request_window_live_rows=num_tokens if graph_window else None,
+            skip_flashmla_init=cp_active or defer_hcu_cp_reindex,
         )
         if cp_active:
             core_attn_metadata.apply_cp_reindex(
@@ -2233,6 +2237,31 @@ class DeepseekV4AttnBackend(
             )
         return self._bcg_tail_buffers
 
+    def _will_hcu_legacy_cp_round_robin_split(self, forward_batch: ForwardBatch) -> bool:
+        if not _is_hcu:
+            return False
+        from sglang.srt.layers.attention.dsa.utils import (
+            can_dsa_cp_split,
+            is_dsa_enable_prefill_cp,
+            is_dsa_prefill_cp_round_robin_split,
+        )
+        from sglang.srt.layers.cp.utils import enable_cp_v2
+
+        if (
+            enable_cp_v2()
+            or not is_dsa_enable_prefill_cp()
+            or not is_dsa_prefill_cp_round_robin_split()
+        ):
+            return False
+        seq_len = (
+            forward_batch.input_ids.shape[0]
+            if forward_batch.input_ids is not None
+            else forward_batch.out_cache_loc.shape[0]
+        )
+        return can_dsa_cp_split(
+            seq_len, get_parallel().attn_cp_size, True, forward_batch
+        )
+
     def convert_late_layer_tail_to_hcu_cp(self, forward_batch: ForwardBatch) -> None:
         """Rebuild the tail over this rank's rows under HCU's legacy prefill CP.
 
@@ -2250,9 +2279,11 @@ class DeepseekV4AttnBackend(
                 "decoder SWA bounded replay under HCU prefill CP needs an MoE A2A "
                 "backend: without one the round-robin input ids are not rank-local"
             )
-        self.tail_forward_metadata = self._build_late_layer_tail_metadata(
-            forward_batch, legacy_cp=True
-        )
+        if not self._tail_built_for_hcu_cp:
+            self.tail_forward_metadata = self._build_late_layer_tail_metadata(
+                forward_batch, legacy_cp=True
+            )
+            self._tail_built_for_hcu_cp = True
         self._prevalidate_cp_request_window_history(forward_batch, tail=True)
 
     def _skips_late_layers(self, forward_batch: ForwardBatch) -> bool:
@@ -2376,9 +2407,15 @@ class DeepseekV4AttnBackend(
                 token_indices=token_indices,
                 contiguous_start=contiguous_start,
             )
-        tail_lens = torch.tensor(tail_lens_cpu, dtype=torch.int32, device=device)
+        tail_lens = async_h2d(tail_lens_cpu, dtype=torch.int32, device=device)
         cp_tail = (
-            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
+            self._late_layer_tail_cp_layout(
+                forward_batch,
+                token_indices,
+                tail_lens,
+                extend_lens_cpu=extend_lens_cpu,
+                tail_lens_cpu=tail_lens_cpu,
+            )
             if legacy_cp or is_cp_active(forward_batch)
             else None
         )
@@ -2416,6 +2453,7 @@ class DeepseekV4AttnBackend(
             metadata.low_ratio_req_indices = torch.repeat_interleave(
                 forward_batch.req_pool_indices.to(torch.int64),
                 tail_lens.to(torch.int64),
+                output_size=sum(tail_lens_cpu),
             )
             positions = _tail_rows(
                 forward_batch.positions,
@@ -2435,6 +2473,7 @@ class DeepseekV4AttnBackend(
                 req = torch.repeat_interleave(
                     forward_batch.req_pool_indices.to(torch.int64),
                     tail_lens.to(torch.int64),
+                    output_size=real_rows,
                 )
                 metadata.low_ratio_req_indices = torch.cat(
                     [req, req[-1:].expand(cap - real_rows)]
@@ -2482,10 +2521,130 @@ class DeepseekV4AttnBackend(
         forward_batch: ForwardBatch,
         token_indices: torch.Tensor,
         tail_lens: torch.Tensor,
+        *,
+        extend_lens_cpu: Optional[List[int]] = None,
+        tail_lens_cpu: Optional[List[int]] = None,
     ) -> dict:
         cp_rank = get_parallel().attn_cp_rank
         cp_size = get_parallel().attn_cp_size
         device = token_indices.device
+        bs = forward_batch.batch_size
+
+        if extend_lens_cpu is not None and tail_lens_cpu is not None:
+            total = int(sum(tail_lens_cpu))
+            tok_parts = []
+            start = 0
+            for n, t in zip(extend_lens_cpu, tail_lens_cpu):
+                if t > 0:
+                    tok_parts.append(
+                        np.arange(start + n - t, start + n, dtype=np.int64)
+                    )
+                start += n
+            token_indices_np = (
+                np.concatenate(tok_parts)
+                if tok_parts
+                else np.empty((0,), dtype=np.int64)
+            )
+            owner_rank_np = token_indices_np % cp_size
+            counts_np = np.bincount(owner_rank_np, minlength=cp_size)
+            counts = counts_np.tolist()
+            max_local = max(counts) if counts else 0
+
+            order_np = np.argsort(owner_rank_np, kind="stable")
+            rank_starts_np = np.zeros(cp_size, dtype=np.int64)
+            if cp_size > 1:
+                rank_starts_np[1:] = np.cumsum(counts_np[:-1], dtype=np.int64)
+            slot_np = np.empty(total, dtype=np.int64)
+            slot_np[order_np] = (
+                np.arange(total, dtype=np.int64) - rank_starts_np[owner_rank_np[order_np]]
+            )
+            gather_index_np = owner_rank_np * max_local + slot_np
+
+            local_tail_rows_np = np.flatnonzero(owner_rank_np == cp_rank).astype(
+                np.int64, copy=False
+            )
+            pad_rows = max_local - counts[cp_rank]
+            pad_start = total + sum(max_local - c for c in counts[:cp_rank])
+            if pad_rows > 0:
+                local_metadata_rows_np = np.concatenate(
+                    [
+                        local_tail_rows_np,
+                        np.arange(pad_start, pad_start + pad_rows, dtype=np.int64),
+                    ]
+                )
+            else:
+                local_metadata_rows_np = local_tail_rows_np
+
+            global_local_tok_np = token_indices_np[local_tail_rows_np]
+            local_token_indices_np = (global_local_tok_np - cp_rank) // cp_size
+
+            tail_req_np = np.repeat(
+                np.arange(bs, dtype=np.int64),
+                np.asarray(tail_lens_cpu, dtype=np.int64),
+            )
+            local_lens_np = np.bincount(
+                tail_req_np[local_tail_rows_np], minlength=bs
+            ).astype(np.int64, copy=False)
+            local_lens_cpu = local_lens_np.tolist()
+
+            n_gi = gather_index_np.shape[0]
+            n_lm = local_metadata_rows_np.shape[0]
+            n_lt = local_token_indices_np.shape[0]
+            n_gl = global_local_tok_np.shape[0]
+            n_ll = local_lens_np.shape[0]
+            packed_cpu = torch.empty(
+                n_gi + n_lm + n_lt + n_gl + n_ll,
+                dtype=torch.int64,
+                pin_memory=(device.type == "cuda"),
+            )
+            packed_np = packed_cpu.numpy()
+            off = 0
+            packed_np[off : off + n_gi] = gather_index_np
+            off += n_gi
+            packed_np[off : off + n_lm] = local_metadata_rows_np
+            off += n_lm
+            packed_np[off : off + n_lt] = local_token_indices_np
+            off += n_lt
+            packed_np[off : off + n_gl] = global_local_tok_np
+            off += n_gl
+            packed_np[off : off + n_ll] = local_lens_np
+
+            packed_dev = packed_cpu.to(device, non_blocking=(device.type == "cuda"))
+            off = 0
+            gather_index = packed_dev[off : off + n_gi]
+            off += n_gi
+            local_metadata_rows = packed_dev[off : off + n_lm]
+            off += n_lm
+            local_token_indices = packed_dev[off : off + n_lt]
+            off += n_lt
+            global_local_tok = packed_dev[off : off + n_gl]
+            off += n_gl
+            local_lens = packed_dev[off : off + n_ll]
+
+            pos_local = forward_batch.positions[global_local_tok]
+            local_positions = (
+                torch.cat([pos_local, forward_batch.positions.new_zeros(pad_rows)])
+                if pad_rows > 0
+                else pos_local
+            )
+            cp_metadata = InterleaveContextParallelMetadata(
+                per_rank_actual_token=[max_local] * cp_size,
+                max_rank_len=[max_local] * cp_size,
+                total_seq_lens=total,
+                bs=bs,
+                per_rank_logical_token=counts,
+                gather_index=gather_index,
+                local_index=local_metadata_rows,
+            )
+            return dict(
+                cp_metadata=cp_metadata,
+                local_token_indices=local_token_indices,
+                local_positions=local_positions,
+                local_lens_cpu=local_lens_cpu,
+                local_lens=local_lens,
+                pad_rows=pad_rows,
+            )
+
         total = token_indices.shape[0]
         owner_rank = token_indices % cp_size
         counts = torch.bincount(owner_rank, minlength=cp_size).tolist()
@@ -2504,7 +2663,6 @@ class DeepseekV4AttnBackend(
 
         local_tail_rows = (owner_rank == cp_rank).nonzero().squeeze(1)
         pad_rows = max_local - counts[cp_rank]
-        # Give each rank distinct padding rows in the compact tail metadata.
         pad_start = total + sum(max_local - c for c in counts[:cp_rank])
         local_metadata_rows = torch.cat(
             [
@@ -2513,7 +2671,7 @@ class DeepseekV4AttnBackend(
             ]
         )
         tail_request_ids = torch.repeat_interleave(
-            torch.arange(forward_batch.batch_size, device=device),
+            torch.arange(bs, device=device),
             tail_lens.to(torch.int64),
             output_size=total,
         )
@@ -2527,13 +2685,13 @@ class DeepseekV4AttnBackend(
             per_rank_actual_token=[max_local] * cp_size,
             max_rank_len=[max_local] * cp_size,
             total_seq_lens=total,
-            bs=forward_batch.batch_size,
+            bs=bs,
             per_rank_logical_token=counts,
             gather_index=gather_index,
             local_index=local_metadata_rows,
         )
         local_lens = torch.bincount(
-            tail_request_ids[local_tail_rows], minlength=forward_batch.batch_size
+            tail_request_ids[local_tail_rows], minlength=bs
         )
         return dict(
             cp_metadata=cp_metadata,
@@ -3010,11 +3168,13 @@ class DeepseekV4AttnBackend(
             # Decode/verify graphs have no late-layer tail; drop the one the
             # prefill graph capture or replay before this batch left behind.
             self.tail_forward_metadata = None
+            self._tail_built_for_hcu_cp = False
         elif isinstance(self.forward_metadata, DSV4RawDecodeMetadata):
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
                 raw_metadata=self.forward_metadata,
             )
             self.tail_forward_metadata = None
+            self._tail_built_for_hcu_cp = False
 
         metadata = self.forward_metadata
         if isinstance(metadata, DSV4Metadata):
@@ -3318,11 +3478,20 @@ class DeepseekV4AttnBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self.skip_late_layers = self._skips_late_layers(forward_batch)
-        self.tail_forward_metadata = (
-            self._build_late_layer_tail_metadata(forward_batch)
-            if self.enable_decoder_swa_bounded_replay
+        need_tail = (
+            self.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
             and not self.skip_late_layers
+        )
+        build_hcu_cp_tail = need_tail and self._will_hcu_legacy_cp_round_robin_split(
+            forward_batch
+        )
+        self._tail_built_for_hcu_cp = build_hcu_cp_tail
+        self.tail_forward_metadata = (
+            self._build_late_layer_tail_metadata(
+                forward_batch, legacy_cp=build_hcu_cp_tail
+            )
+            if need_tail
             else None
         )
 
@@ -3666,6 +3835,10 @@ class DeepseekV4AttnBackend(
                 need_compress=True,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
                 forward_batch=forward_batch,
+                defer_hcu_cp_reindex=(
+                    not use_prefill_cuda_graph
+                    and self._will_hcu_legacy_cp_round_robin_split(forward_batch)
+                ),
             )
         else:
             raise NotImplementedError(f"unsupported mode {forward_batch.forward_mode=}")
@@ -7206,6 +7379,7 @@ class DeepseekV4AttnBackend(
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
         window_num_tokens: Optional[int] = None,
+        skip_flashmla_init: bool = False,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -7364,9 +7538,10 @@ class DeepseekV4AttnBackend(
                 else None
             )
             core_attn_metadata.init_compression_metadata(num_tokens, low_ratio_buffers)
-            core_attn_metadata.init_flashmla_related(
-                is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
-            )
+            if not skip_flashmla_init:
+                core_attn_metadata.init_flashmla_related(
+                    is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
+                )
             if self.trtllm_attn:
                 core_attn_metadata.init_trtllm_sparse_buffers()
         else:
