@@ -792,25 +792,16 @@ def hc_head_torch(
     return y.to(dtype)
 
 
-_FREQS_CIS_TO_COS_SIN: dict[
-    Tuple[int, torch.dtype, torch.device], Tuple[torch.Tensor, torch.Tensor]
-] = {}
-
-
+@functools.lru_cache(maxsize=8)
 def _freqs_cis_to_cos_sin(
     freqs_cis: torch.Tensor, dtype: torch.dtype, device: torch.device
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Derive (cos, sin) bf16 contiguous tables from a complex64 `freqs_cis`,
-    cached by `(id(freqs_cis), dtype, device)` so that all layers sharing the
+    cached by `(freqs_cis, dtype, device)` so that all layers sharing the
     same `freqs_cis` (via `precompute_freqs_cis`'s lru_cache) reuse one pair."""
-    key = (id(freqs_cis), dtype, device)
-    cached = _FREQS_CIS_TO_COS_SIN.get(key)
-    if cached is not None:
-        return cached
     fr = torch.view_as_real(freqs_cis)
     cos = fr[..., 0].to(device=device, dtype=dtype).contiguous()
     sin = fr[..., 1].to(device=device, dtype=dtype).contiguous()
-    _FREQS_CIS_TO_COS_SIN[key] = (cos, sin)
     return cos, sin
 
 
@@ -1252,7 +1243,14 @@ class MqaAttentionBase(nn.Module):
             beta_fast=scaling.get("beta_fast", 32),
             beta_slow=scaling.get("beta_slow", 1),
         )
-        freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
+        if _is_hip:
+            # DefaultModelLoader builds under a torch.device context. Include
+            # the concrete device in the HIP frequency cache key.
+            freqs_cis = precompute_freqs_cis(
+                **self.rope_kwargs, device=torch.get_default_device()
+            )
+        else:
+            freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
         self.freqs_cis: torch.Tensor
 
@@ -1440,14 +1438,12 @@ class MQALayer(MqaAttentionBase):
             )
 
         if _is_hip:
-            cos_cache = (
-                self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+            cos, sin = _freqs_cis_to_cos_sin(
+                self.freqs_cis, torch.bfloat16, self.freqs_cis.device
             )
-            sin_cache = (
-                self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
-            self.register_buffer("cos_cache", cos_cache, persistent=False)
-            self.register_buffer("sin_cache", sin_cache, persistent=False)
+            # Each layer holds broadcast views of the same read-only storage.
+            self.register_buffer("cos_cache", cos[:, None, None, :], persistent=False)
+            self.register_buffer("sin_cache", sin[:, None, None, :], persistent=False)
 
         if alt_streams is not None and (
             (

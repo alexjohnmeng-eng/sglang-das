@@ -33,6 +33,8 @@ def precompute_freqs_cis(
     factor,
     beta_fast,
     beta_slow,
+    *,
+    device: Optional[torch.device] = None,
 ) -> torch.Tensor:
 
     def find_correction_dim(num_rotations, dim, base, max_seq_len):
@@ -50,11 +52,14 @@ def precompute_freqs_cis(
     def linear_ramp_factor(min, max, dim):
         if min == max:
             max += 0.001
-        linear_func = (torch.arange(dim, dtype=torch.float32) - min) / (max - min)
+        linear_func = (torch.arange(dim, dtype=torch.float32, device=device) - min) / (
+            max - min
+        )
         ramp_func = torch.clamp(linear_func, 0, 1)
         return ramp_func
 
-    freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    exponents = torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim
+    freqs = 1.0 / (base**exponents)
     if original_seq_len > 0:
         low, high = find_correction_range(
             beta_fast, beta_slow, dim, base, original_seq_len
@@ -62,7 +67,7 @@ def precompute_freqs_cis(
         smooth = 1 - linear_ramp_factor(low, high, dim // 2)
         freqs = freqs / factor * (1 - smooth) + freqs * smooth
 
-    t = torch.arange(seqlen)
+    t = torch.arange(seqlen, device=device)
     freqs = torch.outer(t, freqs)
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
     return freqs_cis
