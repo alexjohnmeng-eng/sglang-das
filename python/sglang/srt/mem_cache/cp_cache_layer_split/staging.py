@@ -32,6 +32,27 @@ def _get_hcu_staging_fns():
     return _HCU_STAGING_FNS
 
 
+_HCU_ACTIVE_PAGES_FNS = None
+_HCU_ACTIVE_PAGES_TRIED = False
+
+
+def _get_hcu_active_pages_fns():
+    global _HCU_ACTIVE_PAGES_FNS, _HCU_ACTIVE_PAGES_TRIED
+    if not _HCU_ACTIVE_PAGES_TRIED:
+        _HCU_ACTIVE_PAGES_TRIED = True
+        import os
+        if _is_hcu and os.environ.get("SGLANG_HCU_ACTIVE_PAGES_HIP", "1") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import w4a8_ext
+                m = getattr(w4a8_ext, "build_active_pages_mask", None)
+                nz = getattr(w4a8_ext, "nonzero_static_int32", None)
+                if m is not None and nz is not None:
+                    _HCU_ACTIVE_PAGES_FNS = (m, nz)
+            except Exception:
+                _HCU_ACTIVE_PAGES_FNS = None
+    return _HCU_ACTIVE_PAGES_FNS
+
+
 def build_staging_page_map(
     selected_pages: torch.Tensor,
     max_pages: int,
@@ -43,12 +64,16 @@ def build_staging_page_map(
     return fns[0](selected_pages, int(max_pages), bool(static_selected_pages))
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=_is_hcu)
 def build_active_pages_mask(
     indices: torch.Tensor,
     page_size: int,
     max_pages: int,
 ) -> torch.Tensor:
+    if _is_hcu and indices.is_cuda and indices.dtype in (torch.int32, torch.int64):
+        fns = _get_hcu_active_pages_fns()
+        if fns is not None:
+            return fns[0](indices, int(page_size), int(max_pages))
     local_mask = torch.zeros(max_pages, dtype=torch.int32, device=indices.device)
     valid = (indices >= 0) & (indices < max_pages * page_size)
     safe_indices = torch.clamp(indices, min=0, max=max_pages * page_size - 1)
@@ -187,6 +212,10 @@ def active_pages_for_indices(
     local_mask = build_active_pages_mask(indices, page_size, max_pages)
     local_mask = all_reduce_active_pages_mask(local_mask, pynccl_comm)
     if static_size is not None:
+        if _is_hcu and local_mask.is_cuda and local_mask.dtype == torch.int32:
+            fns = _get_hcu_active_pages_fns()
+            if fns is not None:
+                return fns[1](local_mask, int(static_size))
         return torch.nonzero_static(
             local_mask, size=static_size, fill_value=-1
         ).flatten()

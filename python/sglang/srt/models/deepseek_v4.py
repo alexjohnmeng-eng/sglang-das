@@ -2484,7 +2484,7 @@ class MQALayer(MqaAttentionBase):
                 kv = k_nope_out
             elif not unified and use_cp:
                 kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
+                    kv,
                     forward_batch,
                     torch.cuda.current_stream(),
                 )

@@ -445,8 +445,22 @@ class _HcuIpcCpWorkspace:
         if input_tensor.shape[0] == 0:
             return out
         self.seq_id += 1
+        in_arg = (
+            input_tensor
+            if (
+                input_tensor.is_contiguous()
+                or (
+                    input_tensor.ndim == 2
+                    and input_tensor.stride(1) == 1
+                    and input_tensor.stride(0) >= input_tensor.shape[1]
+                    and ((input_tensor.stride(0) * input_tensor.element_size()) & 3) == 0
+                    and (input_tensor.data_ptr() & 3) == 0
+                )
+            )
+            else input_tensor.contiguous()
+        )
         self._ext.ipc_cp_all_gather(
-            input_tensor.contiguous(),
+            in_arg,
             out,
             self.peer_ptrs,
             self.sig_ptrs,

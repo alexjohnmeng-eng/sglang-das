@@ -380,7 +380,10 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             )
 
         if local_logical_len == physical_rank_len and x.shape[0] == physical_rank_len:
-            padded_x = x if x.is_contiguous() else x.contiguous()
+            if x.is_contiguous() or (x.ndim == 2 and x.stride(1) == 1 and x.stride(0) >= x.shape[1]):
+                padded_x = x
+            else:
+                padded_x = x.contiguous()
         else:
             padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
             padded_x[:local_logical_len] = x[:local_logical_len]

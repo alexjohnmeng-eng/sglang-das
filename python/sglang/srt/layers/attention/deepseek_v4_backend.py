@@ -7150,7 +7150,6 @@ class DeepseekV4AttnBackend(
         if is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool):
             if (
                 wave_deq_fn is not None
-                and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
                 and swa_k_layout is KVLayout.V4
                 and swa_token_ids.numel() > 0
                 and (swa_slice.data_ptr() & 15) == 0
@@ -7204,7 +7203,6 @@ class DeepseekV4AttnBackend(
                         not selected_topk
                         and compressed_slice is not None
                         and wave_deq_fn is not None
-                        and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
                         and extra_k_layout is KVLayout.V4
                         and compressed_valid_count is None
                         and (compressed_slice.data_ptr() & 15) == 0
@@ -7252,9 +7250,10 @@ class DeepseekV4AttnBackend(
                 )
         # HCU LightOp reads the packed V4 page bytes directly; the V4.1 layouts
         # keep the generic dequantizer.
+        use_lightop_deq = envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
         if (
             _is_hcu
-            and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
+            and (wave_deq_fn is not None or use_lightop_deq)
             and (compressed_slice is None or extra_k_layout is KVLayout.V4)
             and swa_k_layout is KVLayout.V4
             and (compressed_valid_count is None or selected_topk)
@@ -7273,13 +7272,22 @@ class DeepseekV4AttnBackend(
                         extra_page_size,
                         is_fnuz,
                     )
-                else:
+                elif use_lightop_deq:
                     from lightop.kvcache import dsv4_dequantize_k_cache_paged_out
                     dsv4_dequantize_k_cache_paged_out(
                         extra_k_cache.view(torch.uint8),
                         flat_token_ids,
                         compressed_slice,
                         extra_page_size,
+                    )
+                else:
+                    dequantize_k_cache_paged(
+                        extra_k_cache,
+                        flat_token_ids,
+                        page_size=extra_page_size,
+                        out=compressed_slice,
+                        layout=extra_k_layout,
+                        valid_count=compressed_valid_count,
                     )
             if not fused_swa_done:
                 if (
@@ -7295,13 +7303,21 @@ class DeepseekV4AttnBackend(
                         cache.swa_page_size,
                         is_fnuz,
                     )
-                else:
+                elif use_lightop_deq:
                     from lightop.kvcache import dsv4_dequantize_k_cache_paged_out
                     dsv4_dequantize_k_cache_paged_out(
                         token_to_kv_pool.get_swa_key_buffer_radix(layer_id).view(torch.uint8),
                         swa_token_ids,
                         swa_slice,
                         cache.swa_page_size,
+                    )
+                else:
+                    dequantize_k_cache_paged(
+                        token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
+                        swa_token_ids,
+                        page_size=cache.swa_page_size,
+                        out=swa_slice,
+                        layout=swa_k_layout,
                     )
         else:
             if compressed_slice is not None and not selected_topk:

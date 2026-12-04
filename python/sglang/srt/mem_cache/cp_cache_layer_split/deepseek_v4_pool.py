@@ -575,6 +575,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
     def _clear_swa_read_state(self) -> None:
         self._swa_remapped_indices: Optional[torch.Tensor] = None
         self._swa_remapped_layer_id: Optional[int] = None
+        self._swa_remap_pending = None
 
     def _clear_extra_read_state(self) -> None:
         self._extra_staging_layer_id: Optional[int] = None
@@ -584,6 +585,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         self._extra_page_table_max_pages: Optional[int] = None
         self._extra_remapped_indices: Optional[torch.Tensor] = None
         self._extra_remapped_layer_id: Optional[int] = None
+        self._extra_remap_pending = None
 
     def _clear_indexer_read_state(self) -> None:
         self._indexer_staging_layer_id: Optional[int] = None
@@ -686,14 +688,6 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                     max_pages,
                     static_size,
                 )
-            swa_cache.remapped = remap_indices_to_staging(
-                indices,
-                swa_cache.selected_pages,
-                page_size,
-                max_pages,
-                static_selected_pages=swa_cache.static_selected_pages,
-                page_map=self._ensure_page_map(swa_cache, max_pages),
-            )
         selected_pages = swa_cache.selected_pages
         staging = self._get_staging_buffer("swa")
         owner_cp = self._get_layer_owner_rank(layer_id)
@@ -713,6 +707,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             selected_pages_static=swa_cache.static_selected_pages,
         )
         self._swa_remapped_indices = swa_cache.remapped
+        self._swa_remap_pending = (indices, swa_cache, page_size, max_pages) if swa_cache.remapped is None else None
         self._swa_remapped_layer_id = layer_id
 
     def wait_swa_prefetch(self, layer_id: int) -> None:
@@ -735,13 +730,6 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             c128_cache.selected_pages = self._active_pages_for_indices(
                 indices, page_size, max_pages
             )
-            c128_cache.remapped = remap_indices_to_staging(
-                indices,
-                c128_cache.selected_pages,
-                page_size,
-                max_pages,
-                page_map=self._ensure_page_map(c128_cache, max_pages),
-            )
         selected_pages = c128_cache.selected_pages
         staging = self._get_staging_buffer("extra_c128")
         owner_cp = self._get_layer_owner_rank(layer_id)
@@ -760,6 +748,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             remap_indices=False,
         )
         self._extra_remapped_indices = c128_cache.remapped
+        self._extra_remap_pending = (indices, c128_cache, page_size, max_pages, True) if c128_cache.remapped is None else None
         self._extra_remapped_layer_id = layer_id
         self._extra_staging_layer_id = layer_id
 
@@ -956,14 +945,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 ):
                     self._extra_full_read_key = (ratio, source)
             self._extra_staging_layer_id = layer_id
-            self._extra_remapped_indices = remap_indices_to_staging(
-                indices,
-                selected_cache.selected_pages,
-                pool.page_size,
-                max_pages,
-                static_selected_pages=selected_cache.static_selected_pages,
-                page_map=self._ensure_page_map(selected_cache, max_pages),
-            )
+            self._extra_remapped_indices = None
+            self._extra_remap_pending = (indices, selected_cache, pool.page_size, max_pages, False)
             self._extra_remapped_layer_id = layer_id
 
     def _rebuild_compressed_layer_mapping_for_cp(self) -> None:
@@ -1073,7 +1056,20 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         self, layer_id: int, indices: torch.Tensor
     ) -> torch.Tensor:
         if self._swa_remapped_layer_id == layer_id:
-            assert self._swa_remapped_indices is not None
+            if self._swa_remapped_indices is None:
+                assert self._swa_remap_pending is not None
+                req_indices, swa_cache, page_size, max_pages = self._swa_remap_pending
+                if swa_cache.remapped is None:
+                    swa_cache.remapped = remap_indices_to_staging(
+                        req_indices,
+                        swa_cache.selected_pages,
+                        page_size,
+                        max_pages,
+                        static_selected_pages=swa_cache.static_selected_pages,
+                        page_map=self._ensure_page_map(swa_cache, max_pages),
+                    )
+                self._swa_remapped_indices = swa_cache.remapped
+                self._swa_remap_pending = None
             return self._swa_remapped_indices
         return indices
 
@@ -1257,7 +1253,24 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         self, layer_id: int, indices: torch.Tensor
     ) -> torch.Tensor:
         if self._extra_remapped_layer_id == layer_id:
-            assert self._extra_remapped_indices is not None
+            if self._extra_remapped_indices is None:
+                assert self._extra_remap_pending is not None
+                req_indices, selected_cache, page_size, max_pages, cache_in_slot = self._extra_remap_pending
+                if cache_in_slot and selected_cache.remapped is not None:
+                    remapped = selected_cache.remapped
+                else:
+                    remapped = remap_indices_to_staging(
+                        req_indices,
+                        selected_cache.selected_pages,
+                        page_size,
+                        max_pages,
+                        static_selected_pages=selected_cache.static_selected_pages,
+                        page_map=self._ensure_page_map(selected_cache, max_pages),
+                    )
+                    if cache_in_slot:
+                        selected_cache.remapped = remapped
+                self._extra_remapped_indices = remapped
+                self._extra_remap_pending = None
             return self._extra_remapped_indices
         if self._extra_page_table_remap_layer_id == layer_id:
             assert self._extra_page_table_selected_pages is not None
