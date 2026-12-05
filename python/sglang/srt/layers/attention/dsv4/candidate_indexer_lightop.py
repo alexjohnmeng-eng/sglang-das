@@ -91,7 +91,7 @@ class LightopCandidateIndexer:
         self._dense_topk(logits, seq_lens, metadata, page_indices, raw_indices)
         with torch.cuda.stream(self.alt_stream):
             self.alt_stream.wait_event(producer_ready)
-            table = self._block_table(logits, seq_lens, metadata)
+            table = self._block_table(logits, seq_lens, metadata, skip_schedule=(inputs.q_sf is None and seq_lens.numel() <= 64))
             # select_decode reads these on the main stream
             for t in (table.phys_blocks, table.valid_lens, table.schedule):
                 if t is not None:
@@ -119,6 +119,7 @@ class LightopCandidateIndexer:
         logits: torch.Tensor,
         seq_lens: torch.Tensor,
         metadata,
+        skip_schedule: bool = False,
     ) -> LightopBlockTable:
         phys_blocks, valid_lens = lightop_indexer.candidate_block_table(
             logits,
@@ -129,7 +130,7 @@ class LightopCandidateIndexer:
             self.block_size,
         )
         schedule = None
-        if lightop_indexer.schedule_rows_supported(valid_lens.numel()):
+        if not skip_schedule and lightop_indexer.schedule_rows_supported(valid_lens.numel()):
             # One route per row: select_decode's TB=8 kernel never pairs
             # verify rows. The planner reads valid_lens on device, so a
             # captured graph replans on every replay.
@@ -150,16 +151,30 @@ class LightopCandidateIndexer:
         assert raw_indices is None
         table = candidate_metadata
         assert isinstance(table, LightopBlockTable), type(table)
-        logits = lightop_indexer.paged_mqa_logits_fp4(
-            (inputs.q_fp4, inputs.q_sf),
-            inputs.k_cache,
-            inputs.weights,
-            table.valid_lens,
-            table.phys_blocks,
-            table.schedule,
-            self.topk_blocks * self.block_size,
-            table_block_size=self.block_size,
-        )
+        if inputs.q_sf is None:
+            from megamoe.dcu_megamoe_opt import fp4_mqa_int8_ext
+
+            logits = fp4_mqa_int8_ext.paged_mqa_logits_fp4_int8(
+                inputs.q_fp4,
+                inputs.k_cache,
+                inputs.weights,
+                table.valid_lens,
+                table.phys_blocks,
+                int(self.topk_blocks * self.block_size),
+                int(self.block_size),
+                1,
+            )
+        else:
+            logits = lightop_indexer.paged_mqa_logits_fp4(
+                (inputs.q_fp4, inputs.q_sf),
+                inputs.k_cache,
+                inputs.weights,
+                table.valid_lens,
+                table.phys_blocks,
+                table.schedule,
+                self.topk_blocks * self.block_size,
+                table_block_size=self.block_size,
+            )
         topk_transform_paged(
             logits,
             table.valid_lens,

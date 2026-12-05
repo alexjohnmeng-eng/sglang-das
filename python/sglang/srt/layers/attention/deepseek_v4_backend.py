@@ -213,6 +213,22 @@ _is_sm120 = is_sm120_supported()
 _use_hcu_index_q_rope_pack = _is_hcu and get_bool_env_var(
     "SGLANG_HCU_INDEX_Q_ROPE_PACK", default="true"
 )
+_HCU_FP4_MQA_INT8_EXT = None
+_HCU_FP4_MQA_INT8_TRIED = False
+
+
+def _get_hcu_fp4_mqa_int8_ext():
+    global _HCU_FP4_MQA_INT8_EXT, _HCU_FP4_MQA_INT8_TRIED
+    if not _HCU_FP4_MQA_INT8_TRIED:
+        _HCU_FP4_MQA_INT8_TRIED = True
+        if _is_hcu and os.environ.get("SGLANG_HCU_FP4_MQA_INT8", "0") == "1":
+            try:
+                from megamoe.dcu_megamoe_opt import fp4_mqa_int8_ext
+                _HCU_FP4_MQA_INT8_EXT = fp4_mqa_int8_ext
+            except Exception as exc:
+                logger.warning("fp4_mqa_int8_ext unavailable: %s", exc)
+                _HCU_FP4_MQA_INT8_EXT = None
+    return _HCU_FP4_MQA_INT8_EXT
 
 _use_dpskv4_lightop_quant_k_cache = get_bool_env_var(
     "SGLANG_USE_DPSKV4_LIGHTOP_QUANT_K_CACHE"
@@ -5843,6 +5859,23 @@ class DeepseekV4AttnBackend(
         # fp4 query as (payload, scale), kernel layout [bs, 1, n_heads, dim]. The
         # kernel sums head scores locally, so the indexer heads must be replicated.
         assert indexer.n_local_heads == indexer.n_heads
+        fp4_mqa_int8_ext = _get_hcu_fp4_mqa_int8_ext()
+        use_hcu_int8_mqa = (
+            fp4_mqa_int8_ext is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and q_lora.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and q_lora.is_contiguous()
+            and indexer.n_local_heads in (16, 32, 64)
+            and indexer.index_head_dim == 128
+            and indexer.rope_head_dim == 64
+            and layer.freqs_cis.dtype == torch.complex64
+            and layer.freqs_cis.is_contiguous()
+            and pos.dtype in (torch.int32, torch.int64)
+            and pos.is_contiguous()
+            and metadata.compressed_page_size == 64
+        )
         use_hcu_pack = (
             _use_hcu_index_q_rope_pack
             and x.is_cuda
@@ -5859,7 +5892,24 @@ class DeepseekV4AttnBackend(
             and pos.is_contiguous()
             and not _has_native_hcu_rope_fake_quant()
         )
-        if use_hcu_pack:
+        if use_hcu_int8_mqa:
+            q, _ = indexer.wq_b(q_lora)
+            q = q.view(q.shape[0], indexer.n_local_heads, indexer.index_head_dim)
+            freqs_real = getattr(layer, "_freqs_real_flat", None)
+            if freqs_real is None:
+                freqs_real = torch.view_as_real(layer.freqs_cis).flatten(-2)
+                if not freqs_real.is_contiguous():
+                    freqs_real = freqs_real.contiguous()
+                layer._freqs_real_flat = freqs_real
+            q_fp4, weights = fp4_mqa_int8_ext.fused_q_rope_quant_int8_eo_weights(
+                q,
+                freqs_real,
+                pos,
+                indexer.head_weights_raw(x),
+                indexer.head_weight_scale,
+            )
+            q_sf = None
+        elif use_hcu_pack:
             from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hcu import (
                 index_q_rope_pack_weights_hcu,
             )
@@ -5898,9 +5948,10 @@ class DeepseekV4AttnBackend(
             q = indexer.queries(q_lora, layer.freqs_cis[pos])
             q_fp4, q_sf = quantize_fp4_indexer_tensor(q.flatten(0, 1), rne=True)
             weights = indexer.head_weights(x).float()  # [bs, n_local]
-        bs = q.shape[0]
-        q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
-        q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
+        if q_sf is not None:
+            bs = q.shape[0]
+            q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
+            q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
 
         k_cache = pool.get_index_k_with_scale_buffer(layer.layer_id)
         assert k_cache.dim() == 2
@@ -6510,6 +6561,7 @@ class DeepseekV4AttnBackend(
         compress_ratio: Literal[0, 4, 128],
         layer_id: int,
         forward_batch: ForwardBatch,
+        hcu_decode_fused_woa: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
     ) -> torch.Tensor:
         if q.ndim == 3:
             q = q.unsqueeze(1)
@@ -6569,6 +6621,33 @@ class DeepseekV4AttnBackend(
                         )
                     )
                 ):
+                    if (
+                        hcu_decode_fused_woa is not None
+                        and q3.shape[1] == 64
+                        and hasattr(s32_ext, "fp8_decode_woa_int8")
+                    ):
+                        freqs_real, positions, woa_pitch = hcu_decode_fused_woa
+                        q_i8, xs_f32 = s32_ext.fp8_decode_woa_int8(
+                            q3,
+                            swa_k_cache.view(torch.uint8),
+                            swa_idx,
+                            swa_topk_lengths,
+                            None
+                            if extra_k_cache is None
+                            else extra_k_cache.view(torch.uint8),
+                            extra_idx,
+                            extra_topk_lengths,
+                            self.softmax_scale,
+                            attn_sink,
+                            freqs_real,
+                            positions,
+                            int(woa_pitch),
+                            fp8_dtype == torch.float8_e4m3fnuz,
+                            self._hcu_decode_sparse_mla_split_k,
+                            self._hcu_decode_sparse_mla_partial_o,
+                            self._hcu_decode_sparse_mla_partial_lse,
+                        )
+                        return ("hcu_decode_woa_prequant", q_i8, xs_f32)
                     return s32_ext.fp8_decode(
                         q3,
                         swa_k_cache.view(torch.uint8),
@@ -6586,6 +6665,10 @@ class DeepseekV4AttnBackend(
                         self._hcu_decode_sparse_mla_partial_o,
                         self._hcu_decode_sparse_mla_partial_lse,
                     )
+        if hcu_decode_fused_woa is not None:
+            raise RuntimeError(
+                "hcu_decode_fused_woa was requested (skip_q_rope=True) but fp8_decode_woa_int8 preconditions failed"
+            )
         # With the unified HCU MLA path (SPLIT_PREFILL_DECODE_MLA=0), ordinary
         # prefill also reaches this entrypoint with logical mode EXTEND.  Apply
         # the same FP8 KV gather/upconvert there so FlashMLA receives BF16 KV on
@@ -6667,6 +6750,52 @@ class DeepseekV4AttnBackend(
             forward_batch=forward_batch,
         )
 
+    def will_use_hcu_decode_fp8_woa(
+        self,
+        layer_id: int,
+        compress_ratio: int,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        if (
+            not self._hcu_decode_sparse_mla_fp8
+            or self._dsv4_bf16_flashmla_decode
+            or self.trtllm_attn
+            or forward_batch.forward_mode.is_idle()
+            or _get_logical_forward_mode(forward_batch).is_idle()
+            or not (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            return False
+        s32_ext = _get_hcu_sparse_mla_s32_ext()
+        if s32_ext is None or not hasattr(s32_ext, "fp8_decode_woa_int8"):
+            return False
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None or not isinstance(meta.core_attn_metadata, DSV4AttnMetadata):
+            return False
+        pool = self.token_to_kv_pool
+        if not isinstance(pool, DeepSeekV4TokenToKVPool):
+            return False
+        if (
+            pool.get_swa_key_layout() is not KVLayout.V4
+            or pool.get_swa_key_bytes_per_token() != 584
+            or pool.get_swa_key_buffer_radix(layer_id).dtype == torch.bfloat16
+        ):
+            return False
+        if compress_ratio != 0:
+            extra_buf = pool.get_extra_key_buffer(layer_id)
+            if (
+                extra_buf is not None
+                and (
+                    pool.get_extra_key_layout(layer_id) is not KVLayout.V4
+                    or pool.get_extra_key_bytes_per_token(layer_id) != 584
+                    or extra_buf.dtype == torch.bfloat16
+                )
+            ):
+                return False
+        return True
+
     def will_use_hcu_sparse_prefill(
         self,
         num_tokens: int,
@@ -6746,6 +6875,7 @@ class DeepseekV4AttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         hcu_fused_woa: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        hcu_decode_fused_woa: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -7019,6 +7149,7 @@ class DeepseekV4AttnBackend(
                     compress_ratio=compress_ratio,
                     layer_id=layer_id,
                     forward_batch=forward_batch,
+                    hcu_decode_fused_woa=hcu_decode_fused_woa,
                 )
 
             if forward_batch.forward_mode.is_decode_or_idle() or (
@@ -7037,6 +7168,7 @@ class DeepseekV4AttnBackend(
                     compress_ratio=compress_ratio,
                     layer_id=layer_id,
                     forward_batch=forward_batch,
+                    hcu_decode_fused_woa=hcu_decode_fused_woa,
                 )
 
             if forward_batch.forward_mode.is_prefill(include_draft_extend_v2=True):

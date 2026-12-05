@@ -974,7 +974,13 @@ def _run_mega_routed(
             and (
                 dispatch_info is None
                 or (
-                    dispatch_info.ep_dispatch_algorithm == "dynamic"
+                    (
+                        dispatch_info.ep_dispatch_algorithm == "dynamic"
+                        or (
+                            dispatch_info.ep_dispatch_algorithm == "static"
+                            and dispatch_info.num_physical_experts == moe.config.n_routed_experts
+                        )
+                    )
                     and dispatch_info.partial_logical_to_all_physical_map.dtype in (torch.int32, torch.int64)
                     and dispatch_info.partial_logical_to_all_physical_map_num_valid.dtype in (torch.int32, torch.int64)
                 )

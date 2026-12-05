@@ -310,6 +310,10 @@ def _layout(role,m,g,n,k):
  return batches,n//batches,k*(n//batches),320 if role=='markov_tp8' and m==256 else k,False
 
 
+def woa_pitch(m):
+ return _layout('wo_a',m,8,1024,4096)[3]
+
+
 def _pack(w,g,n,k,batches,lda,astride):
  key=(w.device.index,w.data_ptr(),tuple(w.shape),_version(w),g,n,k,batches,lda,astride)
  with _lock:
@@ -349,51 +353,64 @@ def release_weight_cache(weight):
  return len(keys)
 
 
-def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_major=False,algo_rank=None,prequant_out=False):
+def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_major=False,algo_rank=None,prequant_out=False,prequant_in=None):
  from sglang.kernels.ops.quantization import int8_kernel as quant
- k=x.shape[-1];m=x.shape[0];g=groups;n=rank;role=_role(g,n,k);dt=output_dtype or x.dtype
- if role is None or tile_n not in (None,0) or group_major or algo_rank is not None:
-  return _project_unpacked(x,w,s,g,n,output_dtype=dt,tile_n=tile_n,group_major=group_major,algo_rank=algo_rank)
- if x.ndim!=3 or x.shape[1]!=g or w.shape!=(g*n,k) or w.dtype!=torch.int8 or s.shape!=(g*n,1) or s.dtype!=torch.float32 or not w.is_contiguous() or not s.is_contiguous() or x.device!=w.device or x.device!=s.device:raise ValueError('Invalid optimized INT8 projection tensors')
- if x.dtype not in (torch.bfloat16,torch.float16,torch.float32) or dt not in (torch.bfloat16,torch.float16,torch.float32):raise ValueError('Floating activations/output required')
+ if prequant_in is not None:
+  q_pre,xs_pre=prequant_in
+  m,g_in,k=q_pre.shape;g=groups;n=rank;role=_role(g,n,k);dt=output_dtype or torch.bfloat16;dev=q_pre.device;in_dt=q_pre.dtype
+  if role!='wo_a' or g_in!=g or q_pre.dtype!=torch.int8 or xs_pre.dtype!=torch.float32 or w.shape!=(g*n,k) or w.dtype!=torch.int8 or s.shape!=(g*n,1) or s.dtype!=torch.float32 or not w.is_contiguous() or not s.is_contiguous() or dev!=w.device or dev!=s.device or xs_pre.device!=dev:raise ValueError('Invalid prequantized INT8 projection tensors')
+  if dt not in (torch.bfloat16,torch.float16,torch.float32):raise ValueError('Floating output dtype required')
+ else:
+  k=x.shape[-1];m=x.shape[0];g=groups;n=rank;role=_role(g,n,k);dt=output_dtype or x.dtype;dev=x.device;in_dt=x.dtype
+  if role is None or tile_n not in (None,0) or group_major or algo_rank is not None:
+   return _project_unpacked(x,w,s,g,n,output_dtype=dt,tile_n=tile_n,group_major=group_major,algo_rank=algo_rank)
+  if x.ndim!=3 or x.shape[1]!=g or w.shape!=(g*n,k) or w.dtype!=torch.int8 or s.shape!=(g*n,1) or s.dtype!=torch.float32 or not w.is_contiguous() or not s.is_contiguous() or dev!=w.device or dev!=s.device:raise ValueError('Invalid optimized INT8 projection tensors')
+  if x.dtype not in (torch.bfloat16,torch.float16,torch.float32) or dt not in (torch.bfloat16,torch.float16,torch.float32):raise ValueError('Floating activations/output required')
  # Bound the quantized-input and INT32 accumulator scratch for large prefill.
  # Quantization reduces across K only; partitioning M keeps all arithmetic intact.
- if (os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1'
-     and role=='wo_a' and not torch.cuda.is_current_stream_capturing()
-     and x.dtype is torch.bfloat16 and dt is torch.bfloat16 and 0<=m<=4096):
-  from sglang.kernels.ops.gemm.woa_int8 import woa_marlin_asm
-  return woa_marlin_asm(x,w,s)
- m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
- # Opt in only for measured eager CP8 wo_a shapes; keep the original quantizer.
- if (os.environ.get('SGLANG_DSV41_WOA_INT8_FUSED','0')=='1'
-     and role=='wo_a' and m_tile==2048
-     and not torch.cuda.is_current_stream_capturing()):
-  from sglang.kernels.ops.gemm.woa_int8 import can_use_woa_int8,woa_int8
-  if can_use_woa_int8(x,w,s,g,n,dt):
-   return woa_int8(x,w,s)
+ if prequant_in is None:
+  if (os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1'
+      and role=='wo_a' and not torch.cuda.is_current_stream_capturing()
+      and x.dtype is torch.bfloat16 and dt is torch.bfloat16 and 0<=m<=4096):
+   from sglang.kernels.ops.gemm.woa_int8 import woa_marlin_asm
+   return woa_marlin_asm(x,w,s)
+  m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
+  # Opt in only for measured eager CP8 wo_a shapes; keep the original quantizer.
+  if (os.environ.get('SGLANG_DSV41_WOA_INT8_FUSED','0')=='1'
+      and role=='wo_a' and m_tile==2048
+      and not torch.cuda.is_current_stream_capturing()):
+   from sglang.kernels.ops.gemm.woa_int8 import can_use_woa_int8,woa_int8
+   if can_use_woa_int8(x,w,s,g,n,dt):
+    return woa_int8(x,w,s)
 
- if m_tile>0 and m>m_tile and role=='wo_a':
-  y=torch.empty((m,g,n),device=x.device,dtype=dt)
-  for start in range(0,m,m_tile):
-   end=min(start+m_tile,m)
-   part=_project_packed(x[start:end],w,s,g,n,output_dtype=dt)
-   y[start:end].copy_(part)
-   del part
-  return y
+  if m_tile>0 and m>m_tile and role=='wo_a':
+   y=torch.empty((m,g,n),device=dev,dtype=dt)
+   for start in range(0,m,m_tile):
+    end=min(start+m_tile,m)
+    part=_project_packed(x[start:end],w,s,g,n,output_dtype=dt)
+    y[start:end].copy_(part)
+    del part
+   return y
  # Preserve caller-requested output dtype; default follows activation dtype.
- y=torch.empty((m,g,n),device=x.device,dtype=dt)
+ y=torch.empty((m,g,n),device=dev,dtype=dt)
  if m==0:return y
- x=x.contiguous();batches,lda,astride,pitch,shard=_layout(role,m,g,n,k);packed=_pack(w,g,n,k,batches,lda,astride)
+ batches,lda,astride,pitch,shard=_layout(role,m,g,n,k);packed=_pack(w,g,n,k,batches,lda,astride)
  ops=_load();aid=_algorithms().get('%s:%s:%s:%s:%s:%s:%s'%(role,m,pitch,batches,lda,astride,int(shard)),'')
  key=(w.device.index,m,g,n,k,batches,lda,astride,pitch,shard,aid)
  with _lock:
   plan=_plans.get(key)
   if plan is None:
    plan=ops.prepare(packed,m,g,n,k,batches,lda,astride,pitch,shard,aid);_plans[key]=plan
-   print('BLASLT_OPT_PLAN',json.dumps(dict(role=role,m=m,groups=g,rank=n,k=k,batches=batches,lda=lda,stride=astride,q_pitch=pitch,shard=shard,algorithm=aid or 'heuristic',input_dtype=str(x.dtype),output_dtype=str(dt))),flush=True)
- qstorage=torch.empty((m,g,pitch),device=x.device,dtype=torch.int8);q=qstorage[:,:,:k];xs=torch.empty((m,g,1),device=x.device,dtype=torch.float32);raw=torch.empty((m,g,n),device=x.device,dtype=torch.int32)
- block=triton.next_power_of_2(k)
- quant._per_token_quant_int8[(m*g,)](x,q,xs,None,stride_x=k,stride_xq=pitch,N=k,CAL_SUM=False,BLOCK=block,IS_HIP=quant._is_hip,num_warps=min(max(block//256,1),8),num_stages=1)
+   print('BLASLT_OPT_PLAN',json.dumps(dict(role=role,m=m,groups=g,rank=n,k=k,batches=batches,lda=lda,stride=astride,q_pitch=pitch,shard=shard,algorithm=aid or 'heuristic',input_dtype=str(in_dt),output_dtype=str(dt))),flush=True)
+ raw=torch.empty((m,g,n),device=dev,dtype=torch.int32)
+ if prequant_in is not None:
+  q,xs=prequant_in
+  if q.stride(1)!=pitch or q.stride(2)!=1:raise ValueError(f'prequant_in pitch mismatch: got {q.stride()}, expected pitch={pitch}')
+ else:
+  x=x.contiguous()
+  qstorage=torch.empty((m,g,pitch),device=dev,dtype=torch.int8);q=qstorage[:,:,:k];xs=torch.empty((m,g,1),device=dev,dtype=torch.float32)
+  block=triton.next_power_of_2(k)
+  quant._per_token_quant_int8[(m*g,)](x,q,xs,None,stride_x=k,stride_xq=pitch,N=k,CAL_SUM=False,BLOCK=block,IS_HIP=quant._is_hip,num_warps=min(max(block//256,1),8),num_stages=1)
  ops.gemm(q,packed,raw,plan)
  if shard and dt!=torch.float32:
   _scale_grid[(triton.cdiv(n//batches,2048),m,batches)](raw,xs,s,y,m,n,n//batches,2048,num_warps=4,enable_fp_fusion=False)
@@ -405,8 +422,8 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  elif role=='wo_a' and prequant_out and dt==torch.bfloat16 and g==8 and n==1024:
   from megamoe.dcu_megamoe_opt import w4a8_ext as _w4a8_sq_ext
   from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
-  q_out=torch.empty((m,8192),device=x.device,dtype=torch.int8)
-  s_out=torch.empty((m,1),device=x.device,dtype=torch.float32)
+  q_out=torch.empty((m,8192),device=dev,dtype=torch.int8)
+  s_out=torch.empty((m,1),device=dev,dtype=torch.float32)
   _w4a8_sq_ext.scale_int32_quant_int8_d8192(raw,xs,s,q_out,s_out)
   return Int8PerTokenInput(x=y.view(m,8192),q=q_out,scale=s_out)
  elif role=='wo_a' or dt==torch.float16 or (role=='markov_tp8') or (role=='markov_full' and m<=5) or (role=='lm_head' and m>=256):

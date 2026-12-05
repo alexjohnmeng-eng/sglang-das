@@ -72,7 +72,7 @@ class IndexerInputs:
     row per request, or per draft token under verify)."""
 
     q_fp4: torch.Tensor  # [rows, 1, heads, 64] int8, packed fp4
-    q_sf: torch.Tensor  # [rows, 1, heads] int32, packed ue8m0
+    q_sf: Optional[torch.Tensor]  # [rows, 1, heads] int32 packed ue8m0, or None for HCU INT8 EO
     k_cache: torch.Tensor  # [pages, page_size, 1, 68] uint8, the layer's index-K pool
     weights: torch.Tensor  # [rows, heads] bf16/fp32 head weights
     metadata: PagedIndexerMetadata  # this ratio's lengths, page table and plans

@@ -2170,6 +2170,7 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         q_out: Optional[torch.Tensor] = None,
         x_quant=None,
+        skip_q_rope: bool = False,
     ) -> torch.Tensor:
         """ATOM-style ROCm path: overlap compressors, keep Q/KV on main stream."""
         assert self.alt_streams is not None
@@ -2253,7 +2254,7 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-            q = self._compute_q_b(q_for_wqb, positions, q_out)
+            q = self._compute_q_b(q_for_wqb, positions, q_out, skip_q_rope=skip_q_rope)
             self._compute_kv_to_cache(
                 x_linear, positions, forward_batch, attn_backend, qkv_a=qkv_a
             )
@@ -2916,6 +2917,40 @@ class MQALayer(MqaAttentionBase):
         )
 
         can_fuse_hcu_mla_woa = False
+        can_fuse_hcu_decode_mla_woa = (
+            _is_hcu
+            and not _is_gfx95_supported
+            and os.environ.get("SGLANG_HCU_DECODE_MLA_FUSED_WOA", "0") == "1"
+            and os.environ.get("SGLANG_DSV41_INT8_SERVICE_OPT", "0") == "1"
+            and os.environ.get("SGLANG_DSV41_WOA_MARLIN_ASM", "0") != "1"
+            and not unified
+            and not low_ratio_multi_stream
+            and (not enable_multi_stream or _is_hip)
+            and not self.use_mega_attention
+            and not self.q_head_norm
+            and not self.use_fused_qk_norm_rope
+            and not is_in_breakable_cuda_graph()
+            and q_out is None
+            and q_padded is None
+            and tp_slice == slice(None)
+            and self.wo_a_int8
+            and not self.wo_a_fp8
+            and not self.use_fused_wo_a
+            and self.n_local_heads == 64
+            and self.head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and self.n_local_groups == 8
+            and self.o_lora_rank == 1024
+            and x.shape[0] > 0
+            and x.dtype is torch.bfloat16
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and (attn_sink is None or (attn_sink.dtype == torch.float32 and attn_sink.is_contiguous()))
+            and hasattr(attn_backend, "will_use_hcu_decode_fp8_woa")
+            and attn_backend.will_use_hcu_decode_fp8_woa(
+                self.layer_id, self.compress_ratio, forward_batch
+            )
+        )
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -2927,6 +2962,7 @@ class MQALayer(MqaAttentionBase):
                     attn_backend,
                     q_out,
                     x_quant=x_quant,
+                    skip_q_rope=can_fuse_hcu_decode_mla_woa,
                 )
             elif _is_npu:
                 q = self._forward_prepare_multi_stream_npu(
@@ -3009,7 +3045,7 @@ class MQALayer(MqaAttentionBase):
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
                 overlap_layer_split_prefetch=overlap_layer_split_prefetch,
-                skip_q_rope=can_fuse_hcu_mla_woa,
+                skip_q_rope=(can_fuse_hcu_mla_woa or can_fuse_hcu_decode_mla_woa),
             )
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
@@ -3101,7 +3137,8 @@ class MQALayer(MqaAttentionBase):
                 )
             else:
                 hcu_fused_woa = None
-                if can_fuse_hcu_mla_woa:
+                hcu_decode_fused_woa = None
+                if can_fuse_hcu_mla_woa or can_fuse_hcu_decode_mla_woa:
                     assert inv_rope is None
                     freqs_real = getattr(self, "_freqs_real_flat", None)
                     if freqs_real is None:
@@ -3109,7 +3146,15 @@ class MQALayer(MqaAttentionBase):
                         if not freqs_real.is_contiguous():
                             freqs_real = freqs_real.contiguous()
                         self._freqs_real_flat = freqs_real
-                    hcu_fused_woa = (freqs_real, positions)
+                    if can_fuse_hcu_mla_woa:
+                        hcu_fused_woa = (freqs_real, positions)
+                    else:
+                        from sglang.kernels.ops.gemm import dsv41_int8 as _dsv41_int8
+                        hcu_decode_fused_woa = (
+                            freqs_real,
+                            positions,
+                            _dsv41_int8.woa_pitch(attn_q.shape[0]),
+                        )
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -3122,6 +3167,7 @@ class MQALayer(MqaAttentionBase):
                     # HIP only, for the same reason as rope_kwargs above
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                     **({} if hcu_fused_woa is None else {"hcu_fused_woa": hcu_fused_woa}),
+                    **({} if hcu_decode_fused_woa is None else {"hcu_decode_fused_woa": hcu_decode_fused_woa}),
                 )
             if isinstance(o, tuple) and len(o) == 5 and o[0] == "hcu_woa_prequant":
                 _, q_gm, xs_gm, m_tok, o_dtype = o
@@ -3145,6 +3191,29 @@ class MQALayer(MqaAttentionBase):
                     self.wo_a.weight,
                     self.wo_a.weight_scale,
                     prequant_out=_wo_b_prequant,
+                )
+                return self._project_wo_b(o, defer_all_reduce)
+            if isinstance(o, tuple) and len(o) == 3 and o[0] == "hcu_decode_woa_prequant":
+                _, q_i8, xs_f32 = o
+                _wo_b_prequant_dec = False
+                if (
+                    os.environ.get("SGLANG_HCU_DECODE_WOA_PREQUANT_WOB", "1") == "1"
+                    and self.n_local_groups == 8
+                    and self.o_lora_rank == 1024
+                ):
+                    _qm = getattr(self.wo_b, "quant_method", None)
+                    if _qm is not None:
+                        if not getattr(_qm, "supports_prequantized_input", False) and hasattr(_qm, "enable_prequantized_input"):
+                            _qm.enable_prequantized_input(self.wo_b)
+                        _wo_b_prequant_dec = bool(getattr(_qm, "supports_prequantized_input", False))
+                o = channelwise_int8.grouped(
+                    None,
+                    self.wo_a,
+                    self.n_local_groups,
+                    self.o_lora_rank,
+                    output_dtype=x.dtype,
+                    prequant_out=_wo_b_prequant_dec,
+                    prequant_in=(q_i8, xs_f32),
                 )
                 return self._project_wo_b(o, defer_all_reduce)
             o = o[:, tp_slice, :]

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import copy
 import logging
 from contextlib import nullcontext
@@ -277,6 +279,8 @@ class DSparkAttention(MqaAttentionBase):
         x: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        skip_q_rope: bool = False,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         if _is_hcu:
@@ -287,6 +291,8 @@ class DSparkAttention(MqaAttentionBase):
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
+            if skip_q_rope and q_out is None:
+                return q
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
@@ -389,6 +395,31 @@ class DSparkAttention(MqaAttentionBase):
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
+        attn_sink = self._local_attn_sink()
+        can_fuse_hcu_decode_mla_woa = (
+            _is_hcu
+            and os.environ.get("SGLANG_HCU_DECODE_MLA_FUSED_WOA", "0") == "1"
+            and os.environ.get("SGLANG_DSV41_INT8_SERVICE_OPT", "0") == "1"
+            and os.environ.get("SGLANG_DSV41_WOA_MARLIN_ASM", "0") != "1"
+            and not self.q_head_norm
+            and q_out is None
+            and q_padded is None
+            and self.wo_a_int8
+            and self.n_local_heads == 64
+            and self.head_dim == 512
+            and rd == 64
+            and self.n_local_groups == 8
+            and self.o_lora_rank == 1024
+            and hidden_states.shape[0] > 0
+            and hidden_states.dtype is torch.bfloat16
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and (attn_sink is None or (attn_sink.dtype == torch.float32 and attn_sink.is_contiguous()))
+            and hasattr(attn_backend, "will_use_hcu_decode_fp8_woa")
+            and attn_backend.will_use_hcu_decode_fp8_woa(
+                self.layer_id, 0, forward_batch
+            )
+        )
         if enable_multi_stream:
             current_stream = torch.cuda.current_stream()
             stream_kv = self.alt_streams[0]
@@ -402,7 +433,9 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(
+                hidden_states, positions, q_out=q_out, skip_q_rope=can_fuse_hcu_decode_mla_woa
+            )
             current_stream.wait_stream(stream_kv)
         else:
             kv = self.kv_proj_only(hidden_states)
@@ -413,11 +446,27 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(
+                hidden_states, positions, q_out=q_out, skip_q_rope=can_fuse_hcu_decode_mla_woa
+            )
 
         if q_padded is not None:
             q = q_padded
-        attn_sink = self._local_attn_sink()
+
+        hcu_decode_fused_woa = None
+        if can_fuse_hcu_decode_mla_woa:
+            freqs_real = getattr(self, "_freqs_real_flat", None)
+            if freqs_real is None:
+                freqs_real = torch.view_as_real(self.freqs_cis).flatten(-2)
+                if not freqs_real.is_contiguous():
+                    freqs_real = freqs_real.contiguous()
+                self._freqs_real_flat = freqs_real
+            from sglang.kernels.ops.gemm import dsv41_int8 as _dsv41_int8
+            hcu_decode_fused_woa = (
+                freqs_real,
+                positions,
+                _dsv41_int8.woa_pitch(q.shape[0]),
+            )
 
         o = attn_backend.forward(
             q=q,
@@ -428,7 +477,43 @@ class DSparkAttention(MqaAttentionBase):
             compress_ratio=0,
             attn_sink=attn_sink,
             save_kv_cache=False,
+            **({} if hcu_decode_fused_woa is None else {"hcu_decode_fused_woa": hcu_decode_fused_woa}),
         )
+        if isinstance(o, tuple) and len(o) == 3 and o[0] == "hcu_decode_woa_prequant":
+            _, q_i8, xs_f32 = o
+            _wo_b_prequant_dec = False
+            if (
+                os.environ.get("SGLANG_HCU_DECODE_WOA_PREQUANT_WOB", "1") == "1"
+                and self.n_local_groups == 8
+                and self.o_lora_rank == 1024
+            ):
+                _qm = getattr(self.wo_b, "quant_method", None)
+                if _qm is not None:
+                    if not getattr(_qm, "supports_prequantized_input", False) and hasattr(_qm, "enable_prequantized_input"):
+                        _qm.enable_prequantized_input(self.wo_b)
+                    _wo_b_prequant_dec = bool(getattr(_qm, "supports_prequantized_input", False))
+            o = channelwise_int8.grouped(
+                None,
+                self.wo_a,
+                self.n_local_groups,
+                self.o_lora_rank,
+                output_dtype=hidden_states.dtype,
+                prequant_out=_wo_b_prequant_dec,
+                prequant_in=(q_i8, xs_f32),
+            )
+            from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+            if isinstance(o, Int8PerTokenInput):
+                out, _ = self.wo_b(
+                    o.x, skip_all_reduce=defer_all_reduce, input_quant_args=(o.q, o.scale)
+                )
+            else:
+                value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+                out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+            return (
+                mhc.AttnOutput(out)
+                if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
+                else out
+            )
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]

@@ -580,38 +580,70 @@ def _projection_backend():
     return mode
 
 
-def _grouped(x, w, s, groups, rank, *, output_dtype=None, prequant_out=False):
-    if (
-        x.ndim != 3
-        or x.shape[1] != groups
-        or w.dtype != torch.int8
-        or w.shape != (groups * rank, x.shape[-1])
-        or s.shape != (groups * rank, 1)
-        or s.dtype != torch.float32
-        or not w.is_contiguous()
-        or not s.is_contiguous()
-    ):
-        raise ValueError("Invalid grouped INT8 wo_a weight, scale or activation layout")
-    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        raise ValueError(
-            "INT8 wo_a expects floating-point activations before quantization"
-        )
-    _projection_backend()
-    if x.shape[0] == 0 or rank == 0:
-        return torch.empty(
-            (x.shape[0], groups, rank), device=x.device, dtype=output_dtype or x.dtype
-        )
+def _grouped(x, w, s, groups, rank, *, output_dtype=None, prequant_out=False, prequant_in=None):
+    if prequant_in is not None:
+        q_in, xs_in = prequant_in
+        if (
+            q_in.ndim != 3
+            or q_in.shape[1] != groups
+            or q_in.dtype != torch.int8
+            or xs_in.dtype != torch.float32
+            or w.dtype != torch.int8
+            or w.shape != (groups * rank, q_in.shape[-1])
+            or s.shape != (groups * rank, 1)
+            or s.dtype != torch.float32
+            or not w.is_contiguous()
+            or not s.is_contiguous()
+        ):
+            raise ValueError("Invalid prequantized grouped INT8 wo_a layout")
+        _projection_backend()
+        if q_in.shape[0] == 0 or rank == 0:
+            return torch.empty(
+                (q_in.shape[0], groups, rank),
+                device=q_in.device,
+                dtype=output_dtype or torch.bfloat16,
+            )
+    else:
+        if (
+            x.ndim != 3
+            or x.shape[1] != groups
+            or w.dtype != torch.int8
+            or w.shape != (groups * rank, x.shape[-1])
+            or s.shape != (groups * rank, 1)
+            or s.dtype != torch.float32
+            or not w.is_contiguous()
+            or not s.is_contiguous()
+        ):
+            raise ValueError("Invalid grouped INT8 wo_a weight, scale or activation layout")
+        if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            raise ValueError(
+                "INT8 wo_a expects floating-point activations before quantization"
+            )
+        _projection_backend()
+        if x.shape[0] == 0 or rank == 0:
+            return torch.empty(
+                (x.shape[0], groups, rank), device=x.device, dtype=output_dtype or x.dtype
+            )
     from sglang.kernels.ops.gemm import dsv41_int8 as dsv41_int8_blaslt
 
-    if prequant_out:
+    if prequant_out or prequant_in is not None:
         return dsv41_int8_blaslt.project(
-            x, w, s, groups, rank, output_dtype=output_dtype, prequant_out=True
+            x, w, s, groups, rank, output_dtype=output_dtype, prequant_out=prequant_out, prequant_in=prequant_in
         )
     return dsv41_int8_blaslt.project(x, w, s, groups, rank, output_dtype=output_dtype)
 
 
-def grouped(x, layer, groups, rank, *, prequant_out=False):
-    return _grouped(x, layer.weight, layer.weight_scale, groups, rank, prequant_out=prequant_out)
+def grouped(x, layer, groups, rank, *, output_dtype=None, prequant_out=False, prequant_in=None):
+    return _grouped(
+        x,
+        layer.weight,
+        layer.weight_scale,
+        groups,
+        rank,
+        output_dtype=output_dtype,
+        prequant_out=prequant_out,
+        prequant_in=prequant_in,
+    )
 
 
 def linear(x, weight, scale, *, output_dtype=None):

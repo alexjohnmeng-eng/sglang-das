@@ -714,6 +714,22 @@ def deep_gemm_fp4_paged_mqa_logits(
     On HCU the same contract runs on LightOp (``lightop_indexer``), where
     ``rows_per_request`` pairs verify rows; DeepGEMM ignores it."""
     if _is_hcu:
+        if q_fp4[1] is None:
+            from megamoe.dcu_megamoe_opt import fp4_mqa_int8_ext
+
+            sl = seq_lens.reshape(-1)
+            if sl.dtype != torch.int32:
+                sl = sl.to(torch.int32)
+            return fp4_mqa_int8_ext.paged_mqa_logits_fp4_int8(
+                q_fp4[0],
+                k_cache,
+                weights,
+                sl.contiguous(),
+                page_table,
+                int(max_seq_len),
+                int(table_block_size),
+                int(rows_per_request),
+            )
         from sglang.kernels.ops.attention.dsv4 import lightop_indexer
 
         return lightop_indexer.paged_mqa_logits_fp4(
