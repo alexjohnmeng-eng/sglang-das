@@ -770,7 +770,7 @@ def _post_fusion(
 
         fuse_quant_enabled = (
             os.environ.get("SGLANG_HCU_MEGA_MHC_FUSE_QUANT", "1") == "1"
-            and y.shape[0] > 40
+            and y.shape[0] >= 40
             and y.shape[1] == 5120
         )
         q_out = scale_out = q_local_out = scale_local_out = None

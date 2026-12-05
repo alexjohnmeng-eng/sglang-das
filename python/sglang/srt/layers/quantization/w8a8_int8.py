@@ -580,7 +580,7 @@ def _projection_backend():
     return mode
 
 
-def _grouped(x, w, s, groups, rank, *, output_dtype=None):
+def _grouped(x, w, s, groups, rank, *, output_dtype=None, prequant_out=False):
     if (
         x.ndim != 3
         or x.shape[1] != groups
@@ -603,13 +603,15 @@ def _grouped(x, w, s, groups, rank, *, output_dtype=None):
         )
     from sglang.kernels.ops.gemm import dsv41_int8 as dsv41_int8_blaslt
 
-    return dsv41_int8_blaslt.project(
-        x, w, s, groups, rank, output_dtype=output_dtype
-    )
+    if prequant_out:
+        return dsv41_int8_blaslt.project(
+            x, w, s, groups, rank, output_dtype=output_dtype, prequant_out=True
+        )
+    return dsv41_int8_blaslt.project(x, w, s, groups, rank, output_dtype=output_dtype)
 
 
-def grouped(x, layer, groups, rank):
-    return _grouped(x, layer.weight, layer.weight_scale, groups, rank)
+def grouped(x, layer, groups, rank, *, prequant_out=False):
+    return _grouped(x, layer.weight, layer.weight_scale, groups, rank, prequant_out=prequant_out)
 
 
 def linear(x, weight, scale, *, output_dtype=None):

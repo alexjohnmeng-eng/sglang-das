@@ -3252,8 +3252,22 @@ class MQALayer(MqaAttentionBase):
                     prequant_out=_wo_b_prequant,
                 )
             elif self.wo_a_int8:
+                _wo_b_prequant_dec = False
+                if (
+                    _is_hcu
+                    and os.environ.get("SGLANG_HCU_DECODE_WOA_PREQUANT_WOB", "1") == "1"
+                    and self.n_local_groups == 8
+                    and self.o_lora_rank == 1024
+                    and o.dtype == torch.bfloat16
+                ):
+                    _qm = getattr(self.wo_b, "quant_method", None)
+                    if _qm is not None:
+                        if not getattr(_qm, "supports_prequantized_input", False) and hasattr(_qm, "enable_prequantized_input"):
+                            _qm.enable_prequantized_input(self.wo_b)
+                        _wo_b_prequant_dec = bool(getattr(_qm, "supports_prequantized_input", False))
                 o = channelwise_int8.grouped(
-                    o, self.wo_a, self.n_local_groups, self.o_lora_rank
+                    o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                    prequant_out=_wo_b_prequant_dec,
                 )
             elif fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)

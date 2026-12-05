@@ -244,7 +244,7 @@ def _algorithm_config(path):
         return json.load(f)["algorithms"]
 
 
-def _project_unpacked(x, w, s, groups, rank, *, output_dtype=None, tile_n=None, group_major=False, algo_rank=None):
+def _project_unpacked(x, w, s, groups, rank, *, output_dtype=None, tile_n=None, group_major=False, algo_rank=None, prequant_out=False):
     if (
         x.ndim != 3 or x.shape[1] != groups or groups <= 0 or rank <= 0
         or w.shape != (groups * rank, x.shape[-1])
@@ -349,7 +349,7 @@ def release_weight_cache(weight):
  return len(keys)
 
 
-def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_major=False,algo_rank=None):
+def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_major=False,algo_rank=None,prequant_out=False):
  from sglang.kernels.ops.quantization import int8_kernel as quant
  k=x.shape[-1];m=x.shape[0];g=groups;n=rank;role=_role(g,n,k);dt=output_dtype or x.dtype
  if role is None or tile_n not in (None,0) or group_major or algo_rank is not None:
@@ -402,6 +402,13 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
   if schedule is not None:_scheduled_scale(raw,xs,s,y,m,schedule)
   elif m<=5:_scale_grid[(triton.cdiv(n//batches,2048),m,batches)](raw,xs,s,y,m,n,n//batches,2048,num_warps=4,enable_fp_fusion=False)
   else:ops.scale(raw,xs,s,y,g,batches,True,1)
+ elif role=='wo_a' and prequant_out and dt==torch.bfloat16 and g==8 and n==1024:
+  from megamoe.dcu_megamoe_opt import w4a8_ext as _w4a8_sq_ext
+  from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+  q_out=torch.empty((m,8192),device=x.device,dtype=torch.int8)
+  s_out=torch.empty((m,1),device=x.device,dtype=torch.float32)
+  _w4a8_sq_ext.scale_int32_quant_int8_d8192(raw,xs,s,q_out,s_out)
+  return Int8PerTokenInput(x=y.view(m,8192),q=q_out,scale=s_out)
  elif role=='wo_a' or dt==torch.float16 or (role=='markov_tp8') or (role=='markov_full' and m<=5) or (role=='lm_head' and m>=256):
   sb=2048 if ((role=='wo_a' and m in (16,32,96,128)) or (role=='lm_head' and m>=256) or (role=='markov_tp8' and m>128)) else 1024
   _scale_int32[(triton.cdiv(m*g*n,sb),)](raw,xs,s,y,m,g,n,False,sb,num_warps=8 if sb==2048 else 4,enable_fp_fusion=False)

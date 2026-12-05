@@ -1,3 +1,4 @@
+import os
 # Copyright 2026 Hygon Information Technology Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,8 +95,55 @@ def triton_scaled_mm(
         m_i = a.shape[0]
         k_i = b.shape[0]
         n_i = b.shape[1]
+        if (
+            os.getenv("SGLANG_HCU_DECODE_GEMM_TUNING", "1") == "1"
+            and out_dtype == torch.bfloat16
+            and k_i == 8192
+            and n_i == 5120
+            and m_i <= 64
+        ):
+            try:
+                from lightop import op as _lop
+
+                _blaslt_fn = getattr(_lop, "_lmslimquant_blaslt_w8a8_bf16_gemm", None)
+                if _blaslt_fn is not None:
+                    global _HCU_BLASLT_ALPHA, _HCU_BLASLT_BETA
+                    try:
+                        _alpha = _HCU_BLASLT_ALPHA
+                        _beta = _HCU_BLASLT_BETA
+                    except NameError:
+                        _HCU_BLASLT_ALPHA = torch.tensor([1], dtype=torch.int32)
+                        _HCU_BLASLT_BETA = torch.tensor([0], dtype=torch.int32)
+                        _alpha = _HCU_BLASLT_ALPHA
+                        _beta = _HCU_BLASLT_BETA
+                    out_b = torch.empty((m_i, n_i), dtype=out_dtype, device=a.device)
+                    _blaslt_fn(
+                        b,
+                        a,
+                        scale_b,
+                        scale_a,
+                        out_b,
+                        m_i,
+                        n_i,
+                        k_i,
+                        1,
+                        "TN",
+                        _alpha,
+                        _beta,
+                        None,
+                    )
+                    return out_b
+            except Exception:
+                pass
         if n_i <= 1024 and m_i <= 256:
             tune = 1
+        elif (
+            os.getenv("SGLANG_HCU_DECODE_GEMM_TUNING", "1") == "1"
+            and k_i == 5120
+            and n_i == 1792
+            and m_i <= 64
+        ):
+            tune = 2
         elif n_i <= 2048 and m_i <= 128:
             tune = 1
         elif m_i <= 64:
@@ -216,6 +264,47 @@ def blaslt_scaled_mm(
 
     # Legacy contiguous [N, K]
     n = b.shape[0]
+    if (
+        _is_hcu
+        and bias is None
+        and out_dtype == torch.bfloat16
+        and a.dim() == 2
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and a.dtype == torch.int8
+        and b.dtype == torch.int8
+        and m <= 64
+        and k % 256 == 0
+        and os.getenv("SGLANG_HCU_DECODE_GEMM_TUNING", "1") == "1"
+    ):
+        try:
+            from lightop import op as _lop
+
+            if k == 8192 and n == 5120:
+                _blaslt_fn = getattr(_lop, "_lmslimquant_blaslt_w8a8_bf16_gemm", None)
+                if _blaslt_fn is not None:
+                    global _HCU_BLASLT_ALPHA, _HCU_BLASLT_BETA
+                    try:
+                        _alpha = _HCU_BLASLT_ALPHA
+                        _beta = _HCU_BLASLT_BETA
+                    except NameError:
+                        _HCU_BLASLT_ALPHA = torch.tensor([1], dtype=torch.int32)
+                        _HCU_BLASLT_BETA = torch.tensor([0], dtype=torch.int32)
+                        _alpha = _HCU_BLASLT_ALPHA
+                        _beta = _HCU_BLASLT_BETA
+                    out_b = torch.empty((m, n), dtype=out_dtype, device=a.device)
+                    _blaslt_fn(
+                        b, a, scale_b, scale_a, out_b,
+                        m, n, k, 1, "TN", _alpha, _beta, None,
+                    )
+                    return out_b
+            elif _w8a8_smooth_asm_supported(a.device):
+                return _lop.gemm_w8a8_smooth_asm(
+                    a, b.t(), scale_a, scale_b, None,
+                    out_dtype, m, n, k, True, 9,
+                )
+        except Exception:
+            pass
     _, out = quant_ops.hipblaslt_w8a8_gemm(
         a, b, scale_a, scale_b, m, n, k, "NT", out_dtype
     )

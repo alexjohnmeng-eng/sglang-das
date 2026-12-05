@@ -920,9 +920,21 @@ def _run_mega_routed(
             not moe.is_hash
             and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
         )
+        use_hcu_fused_text_gate = (
+            _is_hcu
+            and not has_vl_gate
+            and not moe.is_hash
+            and moe.num_fused_shared_experts == 0
+            and moe.config.num_experts_per_tok == 6
+            and moe.config.n_routed_experts == 384
+            and getattr(moe.gate, "e_score_correction_bias", None) is not None
+            and moe.gate.e_score_correction_bias.dtype == torch.float32
+            and getattr(getattr(moe.topk, "topk_config", moe.topk), "scoring_func", None) == "sqrtsoftplus"
+            and os.environ.get("SGLANG_HCU_FUSED_TEXT_SQRTSOFTPLUS_GATE", "1") == "1"
+        )
         allow_bf16_logits = (
             _is_hcu
-            and has_vl_gate
+            and (has_vl_gate or use_hcu_fused_text_gate)
             and moe.num_fused_shared_experts == 0
             and moe.config.num_experts_per_tok == 6
             and moe.config.n_routed_experts == 384
@@ -939,7 +951,11 @@ def _run_mega_routed(
             if forward_batch is not None
             else None
         )
-        dispatch_info = ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
+        dispatch_info = (
+            None
+            if getattr(moe.experts, "_skip_expert_location", False)
+            else ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
+        )
         if has_vl_gate:
             routes_pre_staged_flag = [False]
             topk_output = vision_topk(
@@ -953,7 +969,78 @@ def _run_mega_routed(
             )
             if routes_pre_staged_flag[0]:
                 routes_pre_staged_buf = pre_staged_w4a8_buf
+        elif (
+            use_hcu_fused_text_gate
+            and (
+                dispatch_info is None
+                or (
+                    dispatch_info.ep_dispatch_algorithm == "dynamic"
+                    and dispatch_info.partial_logical_to_all_physical_map.dtype in (torch.int32, torch.int64)
+                    and dispatch_info.partial_logical_to_all_physical_map_num_valid.dtype in (torch.int32, torch.int64)
+                )
+            )
+            and router_logits.dtype in (torch.bfloat16, torch.float32)
+            and router_logits.is_contiguous()
+            and router_logits.dim() == 2
+            and router_logits.size(1) == 384
+        ):
+            from megamoe.dcu_megamoe_opt import w4a8_ext as _w4a8_gate_ext
+            from sglang.srt.eplb.expert_distribution import (
+                get_global_expert_distribution_recorder,
+            )
+            from sglang.srt.layers.moe.topk import (
+                StandardTopKOutput,
+                capture_routed_experts_if_allowed,
+            )
+
+            _tcfg = moe.topk.topk_config
+            _direct_stage = (
+                pre_staged_w4a8_buf is not None
+                and pre_staged_w4a8_buf.topk_idx.dtype == torch.int64
+                and pre_staged_w4a8_buf.topk_weights.dtype == torch.float32
+            )
+            _phy_map = (
+                dispatch_info.partial_logical_to_all_physical_map.contiguous()
+                if dispatch_info is not None
+                else None
+            )
+            _phy_nv = (
+                dispatch_info.partial_logical_to_all_physical_map_num_valid.contiguous()
+                if dispatch_info is not None
+                else None
+            )
+            _src_rank = int(dispatch_info.source_rank) if dispatch_info is not None else 0
+            _rank_inv = bool(dispatch_info.rank_invariant) if dispatch_info is not None else False
+            _w, _idx = _w4a8_gate_ext.moe_fused_gate_sqrtsoftplus_vl_384_topk6(
+                router_logits,
+                moe.gate.e_score_correction_bias,
+                None,
+                None,
+                0,
+                bool(_tcfg.renormalize and _tcfg.top_k > 1),
+                float(_tcfg.routed_scaling_factor or 1.0),
+                bool(_tcfg.apply_routed_scaling_factor_on_output),
+                None,
+                False,
+                num_token_non_padded,
+                pre_staged_w4a8_buf.topk_idx if _direct_stage else None,
+                pre_staged_w4a8_buf.topk_weights if _direct_stage else None,
+                _phy_map,
+                _phy_nv,
+                _src_rank,
+                _rank_inv,
+            )
+            capture_routed_experts_if_allowed(_tcfg, moe.layer_id, _idx)
+            if get_global_expert_distribution_recorder().recording:
+                get_global_expert_distribution_recorder().on_select_experts(
+                    topk_ids=_idx
+                )
+            if _direct_stage:
+                routes_pre_staged_buf = pre_staged_w4a8_buf
+            topk_output = StandardTopKOutput(_w, _idx, router_logits)
         else:
+            if router_logits.dtype == torch.bfloat16:
+                router_logits = router_logits.float()
             topk_output = moe.topk(
                 hidden_states,
                 router_logits,
@@ -1485,7 +1572,11 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         )
     experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
     experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
-    metadata = get_global_expert_location_metadata()
+    metadata = (
+        None
+        if getattr(experts, "_skip_expert_location", False)
+        else get_global_expert_location_metadata()
+    )
     if metadata is not None:
         if os.environ.get("SGLANG_HCU_W4A8_EPLB_RANK_PARTIALS", "0") == "1":
             groups = None

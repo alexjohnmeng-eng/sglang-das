@@ -1475,6 +1475,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self._assert_confidence_head_loaded(
             params_dict=params_dict, loaded_params=loaded_params
         )
+        for stage in self.stages:
+            if hasattr(stage, "refresh_mhc_norm_weight_cache"):
+                stage.refresh_mhc_norm_weight_cache()
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
