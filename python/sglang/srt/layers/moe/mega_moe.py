@@ -512,7 +512,8 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         if getattr(moe.experts, "_mega_moe_hcu_int4_weights", False):
             raise RuntimeError("HCU INT4 MegaMoE requires --disable-cuda-graph")
         if getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False):
-            raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
+            if os.environ.get("MEGAMOE_W4A8_MASKED_DECODE", "0") != "1":
+                raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
         # deepgemm.mega supports capture with the graph's static padded rows;
         # topk masks the non-token rows. Keep the same prepared weights/runtime
         # during capture rather than falling back to the generic MoE runner.
@@ -656,7 +657,10 @@ def forward_mega_moe(
         overlap_stream is not None
         and (fused_shared or moe.num_fused_shared_experts == 0)
         and num_tokens > 0
-        and (get_is_capture_mode() or eager_w4a8_overlap)
+        and (
+            (get_is_capture_mode() and not (is_w4a8 and _is_hcu and os.environ.get("MEGAMOE_W4A8_MASKED_DECODE", "0") == "1"))
+            or eager_w4a8_overlap
+        )
     )
 
     if fork_mega_moe:
@@ -767,8 +771,10 @@ def forward_mega_moe(
             and not fused_shared
             and getattr(moe, "shared_experts", None) is not None
             and forward_batch is not None
-            and forward_batch.forward_mode.is_extend()
-            and not get_is_capture_mode()
+            and (
+                (forward_batch.forward_mode.is_extend() and not get_is_capture_mode())
+                or os.environ.get("SGLANG_HCU_W4A8_SHARED_SCATTER_OVERLAP_DECODE", "0") == "1"
+            )
         )
         else "0"
     )
@@ -1069,12 +1075,17 @@ def run_mega_routed_experts(
             f"{num_max_tokens_per_rank}; raise the env var or lower "
             f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
         )
+        is_w4a8_experts = getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
         cuda_graph_max_tokens_per_rank = (
             _get_hcu_cuda_graph_max_tokens_per_rank(
                 num_max_tokens_per_rank,
                 dispatch_num_tokens,
             )
-            if runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE and get_is_capture_mode()
+            if (
+                runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
+                and get_is_capture_mode()
+                and not is_w4a8_experts
+            )
             else None
         )
     else:
@@ -1439,7 +1450,8 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         raise ValueError(
             "W4A8 MegaMoE supports offline EPLB via --init-expert-location; online EPLB is unsupported"
         )
-    if not cuda_graph_fully_disabled():
+    masked_decode = os.environ.get("MEGAMOE_W4A8_MASKED_DECODE", "0") == "1"
+    if not cuda_graph_fully_disabled() and not masked_decode:
         raise ValueError("W4A8 MegaMoE prefill currently requires --disable-cuda-graph")
     # The loader has already placed logical experts into the static physical
     # slots. Repack each slot independently without changing expert order.
@@ -1460,9 +1472,13 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
     )
     for name, env_key in _mode_envs:
         scale = getattr(experts, name)
-        # deepgemm contiguous HIPC modes (1002/1006) apply x16 internally,
+        # deepgemm contiguous (1002/1006) and masked HIPC kernels apply x16 internally,
         # whereas w4a8_ext expects pre-multiplied true scales.
-        scale_mul = 1.0 if os.environ.get(env_key, "").strip() in _dg_modes else 16.0
+        scale_mul = (
+            1.0
+            if (masked_decode or os.environ.get(env_key, "").strip() in _dg_modes)
+            else 16.0
+        )
         scale_data = scale.data if scale_mul == 1.0 else (scale.data * scale_mul)
         setattr(
             experts, name, torch.nn.Parameter(scale_data, requires_grad=False)

@@ -1278,6 +1278,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+            if _is_hcu and get_moe_a2a_backend().is_megamoe():
+                from sglang.srt.layers.moe.mega_moe import (
+                    set_mega_moe_cuda_graph_num_tokens,
+                )
+
+                set_mega_moe_cuda_graph_num_tokens(num_tokens)
 
             def run_once():
                 # Backends may gather live pool mappings into their static

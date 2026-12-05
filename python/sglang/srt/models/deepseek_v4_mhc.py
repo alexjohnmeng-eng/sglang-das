@@ -759,7 +759,7 @@ def _post_fusion(
         and next_hc is not None
         and next_hc.fn_packed is not None
         and mode is not None
-        and (mode.is_extend() or mode.is_decode())
+        and (mode.is_extend() or mode.is_decode_or_idle() or mode.is_target_verify())
         and (not cfg.cp_prefill or mode.is_extend_without_speculative())
         and y.shape[0] > 0
         and y.dtype == residual.dtype == torch.bfloat16
@@ -779,8 +779,13 @@ def _post_fusion(
         if (
             fuse_quant_enabled
             and next.w4a8_moe is not None
-            and mode.is_extend()
-            and not get_is_capture_mode()
+            and (
+                (mode.is_extend() and not get_is_capture_mode())
+                or (
+                    os.environ.get("MEGAMOE_W4A8_MASKED_DECODE", "0") == "1"
+                    and (mode.is_decode_or_idle() or mode.is_target_verify())
+                )
+            )
             and os.environ.get("SGLANG_HCU_W4A8_FUSED_IO", "1") == "1"
             and os.environ.get("SGLANG_HCU_W4A8_SHARED_OVERLAP", "0") != "1"
         ):
