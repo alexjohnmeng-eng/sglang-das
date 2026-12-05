@@ -1828,6 +1828,15 @@ class DeepseekV4AttnBackend(
         self._dsv4_bf16_flashmla_workspaces: Dict[
             str, Tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        self._hcu_decode_sparse_mla_fp8 = (
+            _is_hcu
+            and os.environ.get("SGLANG_HCU_DECODE_SPARSE_MLA_FP8", "0") == "1"
+        )
+        self._hcu_decode_sparse_mla_split_k = int(
+            os.environ.get("SGLANG_HCU_DECODE_SPARSE_MLA_SPLIT_K", "0")
+        )
+        self._hcu_decode_sparse_mla_partial_o: Optional[torch.Tensor] = None
+        self._hcu_decode_sparse_mla_partial_lse: Optional[torch.Tensor] = None
         if self._dsv4_lightop_bf16_gather and not self._dsv4_bf16_flashmla_decode:
             raise RuntimeError(
                 "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER requires "
@@ -4058,6 +4067,22 @@ class DeepseekV4AttnBackend(
         return held
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        if self._hcu_decode_sparse_mla_fp8 and max_num_tokens > 0:
+            max_splits = max(10, self._hcu_decode_sparse_mla_split_k)
+            num_heads = self.model_runner.model_config.num_attention_heads
+            attn_tp_size = getattr(self.model_runner, "attn_tp_size", 1)
+            if attn_tp_size and attn_tp_size > 1 and num_heads % attn_tp_size == 0:
+                num_heads //= attn_tp_size
+            self._hcu_decode_sparse_mla_partial_o = torch.empty(
+                (max_splits, max_num_tokens, num_heads, 512),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self._hcu_decode_sparse_mla_partial_lse = torch.empty(
+                (max_splits, max_num_tokens, num_heads),
+                dtype=torch.float32,
+                device=self.device,
+            )
         if self._dsv4_bf16_flashmla_decode:
             self._allocate_dsv4_bf16_flashmla_workspace(
                 "combined",
@@ -6494,6 +6519,73 @@ class DeepseekV4AttnBackend(
             extra_indices = extra_indices.unsqueeze(1)
 
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
+        if (
+            self._hcu_decode_sparse_mla_fp8
+            and not self._dsv4_bf16_flashmla_decode
+            and not logical_forward_mode.is_idle()
+            and swa_k_cache.dtype != torch.bfloat16
+            and swa_k_cache.ndim == 4
+            and swa_k_cache.shape[2] == 1
+            and swa_k_cache.shape[3] == 584
+            and q.dtype == torch.bfloat16
+            and q.shape[-1] == 512
+            and q.shape[-2] % 64 == 0
+            and self.token_to_kv_pool.get_swa_key_layout() is KVLayout.V4
+            and (
+                extra_k_cache is None
+                or (
+                    extra_k_cache.dtype != torch.bfloat16
+                    and extra_k_cache.ndim == 4
+                    and extra_k_cache.shape[2] == 1
+                    and extra_k_cache.shape[3] == 584
+                    and self.token_to_kv_pool.get_extra_key_layout(layer_id)
+                    is KVLayout.V4
+                )
+            )
+        ):
+            s32_ext = _get_hcu_sparse_mla_s32_ext()
+            if s32_ext is not None and hasattr(s32_ext, "fp8_decode"):
+                q3 = q.squeeze(1) if q.ndim == 4 and q.shape[1] == 1 else q
+                swa_idx = (
+                    swa_page_indices.squeeze(1)
+                    if swa_page_indices.ndim == 3 and swa_page_indices.shape[1] == 1
+                    else swa_page_indices
+                )
+                extra_idx = (
+                    extra_indices.squeeze(1)
+                    if extra_indices is not None
+                    and extra_indices.ndim == 3
+                    and extra_indices.shape[1] == 1
+                    else extra_indices
+                )
+                if (
+                    q3.ndim == 3
+                    and q3.stride(2) == 1
+                    and (
+                        attn_sink is None
+                        or (
+                            attn_sink.dtype == torch.float32
+                            and attn_sink.is_contiguous()
+                        )
+                    )
+                ):
+                    return s32_ext.fp8_decode(
+                        q3,
+                        swa_k_cache.view(torch.uint8),
+                        swa_idx,
+                        swa_topk_lengths,
+                        None
+                        if extra_k_cache is None
+                        else extra_k_cache.view(torch.uint8),
+                        extra_idx,
+                        extra_topk_lengths,
+                        self.softmax_scale,
+                        attn_sink,
+                        fp8_dtype == torch.float8_e4m3fnuz,
+                        self._hcu_decode_sparse_mla_split_k,
+                        self._hcu_decode_sparse_mla_partial_o,
+                        self._hcu_decode_sparse_mla_partial_lse,
+                    )
         # With the unified HCU MLA path (SPLIT_PREFILL_DECODE_MLA=0), ordinary
         # prefill also reaches this entrypoint with logical mode EXTEND.  Apply
         # the same FP8 KV gather/upconvert there so FlashMLA receives BF16 KV on
