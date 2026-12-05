@@ -1,26 +1,29 @@
-# DeepSeek-V4.1 gfx936 PD prefill profile
+# DeepSeek-V4.1 gfx936 PD Deployment Profiles
 
-This profile is for the existing gfx936 PD deployment with CP8/EP8,
-Mooncake, the tuned GEMM package, and the local MegaMoE dependency overlay.
-It uses that deployment's `launch_p_opt_perf.sh` and red16 expert placement
-under `PROJECT_DIR`, and imports Python from this checkout. Run in the
-existing service container:
+Paired Prefill (`prefill_cp8_chunk31.sh`) and Decode (`decode_dp8_ep8.sh`) launch profiles for the local gfx936 PD deployment. Both wrappers share the exact same `sglang-das` checkout and `optlibs/megamoe_src` custom HIP kernel overlay (`w4a8_ext` + `sparse_mla_s32_ext`).
 
-```sh
-PROJECT_DIR=/share_dev/fjmeng2/sglang-test-1125   bash benchmark/dsv41/dcu/prefill_cp8_chunk31.sh --dry-run
+## Rebuilding Custom Kernels (`optlibs/megamoe_src`)
+
+```bash
+cd /share_dev/fjmeng2/sglang-test-1125/optlibs/megamoe_src
+./build_kernels.sh          # build w4a8_ext + sparse_mla_s32_ext and verify symbols
+./build_kernels.sh --clean  # clean rebuild
+./build_kernels.sh check    # verify in-place .so artifacts without rebuilding
 ```
 
-For a live run remove `--dry-run`, retain the existing Decode worker, and
-restart the Router after both workers report healthy. This profile fixes
-chunk/max-prefill at 31,744 (strictly below 32,768), the MegaMoE per-rank token
-limit at 3,968, static memory fraction at 0.85, Full KV at 2,341,632 and SWA KV
-at 128,768. Radix cache is disabled and CP Cache LayerSplit is enabled by the
-underlying launcher. The context-length limit is unchanged at 1,048,576.
+## Dry-Run & Launch (Inside `fj1112` Container)
 
-Compared with 28,672 using the same RoPE sharing implementation and 200
-historical requests (concurrency 32, one output token), this profile reached
-85,377.34 vs 83,478.89 input tokens/s. On strictly 65,536-token diverse text,
-two 32-request runs reached 83,132.04 and 84,049.20 vs 82,448.10 tokens/s for
-the matched control. Full HumanEval via the deployment's `eval.sh` passed
-159/164. See `DCU_PREFILL_OPT_LEDGER.md` in `PROJECT_DIR` for the eight-rank
-trace comparison and full reproduction records.
+```bash
+# Dry-run checks
+PROJECT_DIR=/share_dev/fjmeng2/sglang-test-1125 bash benchmark/dsv41/dcu/prefill_cp8_chunk31.sh --dry-run
+PROJECT_DIR=/share_dev/fjmeng2/sglang-test-1125 bash benchmark/dsv41/dcu/decode_dp8_ep8.sh --dry-run
+```
+
+Start Prefill on `.54` (`prefill_cp8_chunk31.sh`), Decode on `.55` (`decode_dp8_ep8.sh`), wait for both `/health` endpoints to report HTTP 200, and then restart the Router (`router.sh`).
+
+## Validated Baseline (`stack33`, `153427cfea`)
+
+- Prefill settings: `CHUNK=31744`, `MAX_PREFILL_TOKENS=31744`, `MEM_FRACTION=0.85`, Full KV `2,341,632`, SWA ratio `0.070` (`163,840`), `EP_NUM_REDUNDANT_EXPERTS=16`, `--disable-radix-cache`, CP8 Cache LayerSplit + bounded SWA replay.
+- Strict 65,536-token `exact32` (`N=32/C=32/OUTLEN=1`): `100,258`–`100,298 tok/s`.
+- Historical `hist200` (`N=200/C=32/OUTLEN=1`): `101,354.94 tok/s`.
+- HumanEval (`eval.sh`): `160/164` (`97.56%`). See `DCU_PREFILL_OPT_LEDGER.md` in `PROJECT_DIR`.
