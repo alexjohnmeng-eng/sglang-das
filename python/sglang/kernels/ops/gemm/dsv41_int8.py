@@ -244,17 +244,37 @@ def _algorithm_config(path):
         return json.load(f)["algorithms"]
 
 
-def _project_unpacked(x, w, s, groups, rank, *, output_dtype=None, tile_n=None, group_major=False, algo_rank=None, prequant_out=False):
-    if (
-        x.ndim != 3 or x.shape[1] != groups or groups <= 0 or rank <= 0
-        or w.shape != (groups * rank, x.shape[-1])
-        or w.dtype != torch.int8 or not w.is_contiguous()
-        or s.shape != (groups * rank, 1)
-        or s.dtype != torch.float32 or not s.is_contiguous()
-        or x.device != w.device or x.device != s.device
-    ):
-        raise ValueError("Invalid channelwise INT8 projection tensors")
-    output_dtype = output_dtype or x.dtype
+def _project_unpacked(x, w, s, groups, rank, *, output_dtype=None, tile_n=None, group_major=False, algo_rank=None, prequant_out=False, prequant_in=None):
+    if prequant_in is not None:
+        q_pre, xs_pre = prequant_in
+        if (
+            q_pre.ndim != 3 or q_pre.shape[1] != groups or groups <= 0 or rank <= 0
+            or q_pre.dtype != torch.int8 or xs_pre.dtype != torch.float32
+            or w.shape != (groups * rank, q_pre.shape[-1])
+            or w.dtype != torch.int8 or not w.is_contiguous()
+            or s.shape != (groups * rank, 1)
+            or s.dtype != torch.float32 or not s.is_contiguous()
+            or q_pre.device != w.device or q_pre.device != s.device or xs_pre.device != w.device
+        ):
+            raise ValueError("Invalid prequantized channelwise INT8 projection tensors")
+        t = q_pre.shape[0]
+        k_dim = q_pre.shape[-1]
+        dev = q_pre.device
+        output_dtype = output_dtype or torch.bfloat16
+    else:
+        if (
+            x.ndim != 3 or x.shape[1] != groups or groups <= 0 or rank <= 0
+            or w.shape != (groups * rank, x.shape[-1])
+            or w.dtype != torch.int8 or not w.is_contiguous()
+            or s.shape != (groups * rank, 1)
+            or s.dtype != torch.float32 or not s.is_contiguous()
+            or x.device != w.device or x.device != s.device
+        ):
+            raise ValueError("Invalid channelwise INT8 projection tensors")
+        t = x.shape[0]
+        k_dim = x.shape[-1]
+        dev = x.device
+        output_dtype = output_dtype or x.dtype
     if output_dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("HIP projection output requires BF16/FP16/FP32")
     if tile_n is None:
@@ -262,19 +282,22 @@ def _project_unpacked(x, w, s, groups, rank, *, output_dtype=None, tile_n=None, 
     if tile_n < 0:
         raise ValueError("INT8 BLASLt tile size must be non-negative")
     ops = load_native()
-    t = x.shape[0]
     if algo_rank is None:
         config = os.environ.get("SGLANG_DSV41_INT8_BLASLT_ALGO_CONFIG")
-        key = f"{t}:{groups}:{rank}:{x.shape[-1]}:{tile_n}:{int(group_major)}"
+        key = f"{t}:{groups}:{rank}:{k_dim}:{tile_n}:{int(group_major)}"
         algo_rank = int(_algorithm_config(config).get(key, 0)) if config else 0
-    y = torch.empty((t, groups, rank), device=x.device, dtype=output_dtype)
+    y = torch.empty((t, groups, rank), device=dev, dtype=output_dtype)
     if not t:
         return y
-    q, xs = quantize(x)
+    if prequant_in is not None:
+        q = q_pre.contiguous()
+        xs = xs_pre.contiguous()
+    else:
+        q, xs = quantize(x)
     if group_major:
         q = q.transpose(0, 1).contiguous()
     raw = torch.empty((groups, t, rank) if group_major else (t, groups, rank),
-                      device=x.device, dtype=torch.int32)
+                      device=dev, dtype=torch.int32)
     ops.gemm_out(q, w, raw, groups, tile_n, group_major, algo_rank)
     ops.scale_out(raw, xs, s, y, groups, group_major)
     return y

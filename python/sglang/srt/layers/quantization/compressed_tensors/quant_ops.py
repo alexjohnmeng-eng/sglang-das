@@ -280,7 +280,7 @@ def blaslt_scaled_mm(
         try:
             from lightop import op as _lop
 
-            if k == 8192 and n == 5120:
+            if (k == 8192 and n == 5120) or (k == 5120 and n == 1792):
                 _blaslt_fn = getattr(_lop, "_lmslimquant_blaslt_w8a8_bf16_gemm", None)
                 if _blaslt_fn is not None:
                     global _HCU_BLASLT_ALPHA, _HCU_BLASLT_BETA

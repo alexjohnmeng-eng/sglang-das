@@ -1017,6 +1017,9 @@ def _run_mega_routed(
             )
             _src_rank = int(dispatch_info.source_rank) if dispatch_info is not None else 0
             _rank_inv = bool(dispatch_info.rank_invariant) if dispatch_info is not None else False
+            _hist_row = _get_hcu_decode_eplb_hist_buf(
+                router_logits.device, False, int(moe.layer_id), 384
+            )
             _w, _idx = _w4a8_gate_ext.moe_fused_gate_sqrtsoftplus_vl_384_topk6(
                 router_logits,
                 moe.gate.e_score_correction_bias,
@@ -1026,7 +1029,7 @@ def _run_mega_routed(
                 bool(_tcfg.renormalize and _tcfg.top_k > 1),
                 float(_tcfg.routed_scaling_factor or 1.0),
                 bool(_tcfg.apply_routed_scaling_factor_on_output),
-                None,
+                _hist_row,
                 False,
                 num_token_non_padded,
                 pre_staged_w4a8_buf.topk_idx if _direct_stage else None,
@@ -1054,6 +1057,14 @@ def _run_mega_routed(
                 expert_location_dispatch_info=dispatch_info,
                 **topk_kwargs,
             )
+            if getattr(moe, "is_nextn", False) and moe.config.n_routed_experts == 128:
+                _dhist = _get_hcu_decode_eplb_hist_buf(
+                    topk_output.topk_ids.device, True, int(moe.layer_id), 128
+                )
+                if _dhist is not None:
+                    _flat_ids = topk_output.topk_ids.reshape(-1)
+                    _valid = (_flat_ids >= 0).to(torch.int32)
+                    _dhist.scatter_add_(0, _flat_ids.clamp(min=0, max=127).to(torch.int64), _valid)
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
     else:
@@ -1113,6 +1124,56 @@ def _run_mega_routed(
         fused_shared_out=fused_shared_out,
         launch_shared_hook=launch_shared_hook,
     )
+
+
+
+_HCU_DECODE_EPLB_HIST_STATE = {}
+_HCU_DECODE_EPLB_HIST_REGISTERED = False
+
+
+def _get_hcu_decode_eplb_hist_buf(device: torch.device, is_draft: bool, layer_id: int, num_experts: int):
+    global _HCU_DECODE_EPLB_HIST_REGISTERED
+    dump_dir = os.environ.get("SGLANG_HCU_DUMP_DECODE_EPLB_HIST", "").strip()
+    if not dump_dir:
+        return None
+    key = ("draft" if is_draft else "target", device.index)
+    buf = _HCU_DECODE_EPLB_HIST_STATE.get(key)
+    if buf is None:
+        num_layers = 3 if is_draft else 40
+        buf = torch.zeros((num_layers, num_experts), dtype=torch.int32, device=device)
+        _HCU_DECODE_EPLB_HIST_STATE[key] = buf
+        if not _HCU_DECODE_EPLB_HIST_REGISTERED:
+            _HCU_DECODE_EPLB_HIST_REGISTERED = True
+            import atexit, json, signal
+            from pathlib import Path
+
+            def _dump_hists(*_args):
+                try:
+                    import torch.distributed as _dist
+                    rank = _dist.get_rank() if _dist.is_initialized() else int(os.environ.get("RANK", "0"))
+                except Exception:
+                    rank = int(os.environ.get("RANK", "0"))
+                try:
+                    out = {"rank": rank}
+                    for k, t in list(_HCU_DECODE_EPLB_HIST_STATE.items()):
+                        if isinstance(k, tuple) and len(k) == 2 and isinstance(t, torch.Tensor):
+                            out[k[0]] = t.detach().cpu().tolist()
+                    Path(dump_dir).mkdir(parents=True, exist_ok=True)
+                    out_path = Path(dump_dir) / f"rank_{rank}.json"
+                    tmp_path = Path(dump_dir) / f"rank_{rank}.json.tmp"
+                    tmp_path.write_text(json.dumps(out))
+                    tmp_path.replace(out_path)
+                    print(f"[HCU_DECODE_EPLB_HIST] rank {rank} dumped to {out_path}", flush=True)
+                except Exception as exc:
+                    print(f"[HCU_DECODE_EPLB_HIST] rank {rank} dump failed: {exc}", flush=True)
+
+            atexit.register(_dump_hists)
+            try:
+                signal.signal(signal.SIGUSR2, _dump_hists)
+            except Exception:
+                pass
+    idx = layer_id % buf.size(0)
+    return buf[idx]
 
 
 def run_mega_routed_experts(
