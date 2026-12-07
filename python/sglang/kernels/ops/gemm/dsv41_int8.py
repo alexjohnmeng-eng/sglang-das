@@ -361,6 +361,11 @@ def _prepare_packed_weight(w):
  n0,k=w.shape;g=8 if (n0,k)==(8192,4096) else 1;n=n0//g;role=_role(g,n,k)
  if role is None:return
  if role=='wo_a' and os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1':return
+ if role in ('markov_tp8','markov_full'):
+  try:
+   from sglang.srt.runtime_context import get_disagg
+   if get_disagg().disaggregation_mode=='prefill':return
+  except Exception:pass
  for m in ([1,256] if role in ('markov_tp8','markov_full') else [1]):
   batches,lda,astride,_,_=_layout(role,m,g,n,k);_pack(w,g,n,k,batches,lda,astride)
 
@@ -396,11 +401,11 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  # Quantization reduces across K only; partitioning M keeps all arithmetic intact.
  if prequant_in is None:
   if (os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1'
-      and role=='wo_a' and not prequant_out and not torch.cuda.is_current_stream_capturing()
-      and x.dtype is torch.bfloat16 and dt is torch.bfloat16 and 0<=m<=4096):
+      and role=='wo_a' and not torch.cuda.is_current_stream_capturing()):
    from sglang.kernels.ops.gemm.woa_int8 import _gfx936,woa_marlin_asm
    if _gfx936(dev):
-    return woa_marlin_asm(x,w,s)
+    want_pq=bool(prequant_out and dt==torch.bfloat16 and g==8 and n==1024)
+    return woa_marlin_asm(x,w,s,prequant_out=want_pq,output_dtype=dt)
   m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
   # Opt in only for measured eager CP8 wo_a shapes; keep the original quantizer.
   if (os.environ.get('SGLANG_DSV41_WOA_INT8_FUSED','0')=='1'

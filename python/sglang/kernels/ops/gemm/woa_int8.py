@@ -189,16 +189,54 @@ def _get_woa_m_indices(device, m_pad):
     return t
 
 
-def woa_marlin_asm(x, weight, weight_scale):
+def woa_marlin_asm(x, weight, weight_scale, *, prequant_out: bool = False, output_dtype=None):
     """In-place Marlin-packed grouped W8A8 ASM for wo_a [M, 8, 4096] -> [M, 8, 1024]."""
     from lightop import gemmopt
     from sglang.kernels.ops.quantization import int8_kernel as quant
+    out_dt = output_dtype or x.dtype
     with torch.cuda.device(x.device):
         m = x.shape[0]
         if m == 0:
-            return torch.empty((0, 8, 1024), device=x.device, dtype=x.dtype)
+            if prequant_out:
+                from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+                return Int8PerTokenInput(
+                    x=torch.empty((0, 8192), device=x.device, dtype=out_dt),
+                    q=torch.empty((0, 8192), device=x.device, dtype=torch.int8),
+                    scale=torch.empty((0, 1), device=x.device, dtype=torch.float32),
+                )
+            return torch.empty((0, 8, 1024), device=x.device, dtype=out_dt)
+        if m > 4096:
+            if prequant_out:
+                from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+                q_out = torch.empty((m, 8192), device=x.device, dtype=torch.int8)
+                s_out = torch.empty((m, 1), device=x.device, dtype=torch.float32)
+                for start in range(0, m, 4096):
+                    end = min(start + 4096, m)
+                    part = woa_marlin_asm(
+                        x[start:end], weight, weight_scale,
+                        prequant_out=True, output_dtype=out_dt,
+                    )
+                    q_out[start:end].copy_(part.q)
+                    s_out[start:end].copy_(part.scale)
+                    del part
+                return Int8PerTokenInput(
+                    x=torch.zeros((1,), device=x.device, dtype=out_dt).expand(m, 8192),
+                    q=q_out,
+                    scale=s_out,
+                )
+            out_mg = torch.empty((m, 8, 1024), device=x.device, dtype=out_dt)
+            for start in range(0, m, 4096):
+                end = min(start + 4096, m)
+                out_mg[start:end].copy_(
+                    woa_marlin_asm(
+                        x[start:end], weight, weight_scale,
+                        prequant_out=False, output_dtype=out_dt,
+                    )
+                )
+            return out_mg
         m_pad = ((m + 255) // 256) * 256
-        x_gm = x.transpose(0, 1).contiguous()
+        x_bf16 = x if x.dtype is torch.bfloat16 else x.to(torch.bfloat16)
+        x_gm = x_bf16.transpose(0, 1).contiguous()
         if m_pad > m:
             q_gm = torch.zeros((8, m_pad, 4096), device=x.device, dtype=torch.int8)
             xs_gm = torch.zeros((8, m_pad), device=x.device, dtype=torch.float32)
@@ -222,7 +260,7 @@ def woa_marlin_asm(x, weight, weight_scale):
                 num_warps=8, num_stages=1)
         w_m = _get_woa_marlin_weight(weight)
         sw = weight_scale.view(8, 1024)
-        out_gm = torch.empty((8, m_pad, 1024), device=x.device, dtype=x.dtype)
+        out_gm = torch.empty((8, m_pad, 1024), device=x.device, dtype=torch.bfloat16)
         m_ind = _get_woa_m_indices(x.device, m_pad)
         gemmopt.m_grouped_w8a8_gemm_nt_contig_asm(
             (q_gm.view(8 * m_pad, 4096), xs_gm.view(8 * m_pad)),
@@ -231,13 +269,30 @@ def woa_marlin_asm(x, weight, weight_scale):
             m_ind,
             {"MODE": 1000},
         )
-        _, fn_t, _ = _get_woa_gm_fns()
-        out_mg = torch.empty((m, 8, 1024), device=x.device, dtype=x.dtype)
+        _, fn_t, fn_tq = _get_woa_gm_fns()
+        if prequant_out:
+            from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+            q_out = torch.empty((m, 8192), device=x.device, dtype=torch.int8)
+            s_out = torch.empty((m, 1), device=x.device, dtype=torch.float32)
+            if fn_tq is not None:
+                fn_tq(out_gm, q_out, s_out)
+            else:
+                out_mg_flat = out_gm[:, :m, :].transpose(0, 1).contiguous().view(m, 8192)
+                quant._per_token_quant_int8[(m,)](
+                    out_mg_flat, q_out, s_out, None, stride_x=8192, stride_xq=8192,
+                    N=8192, CAL_SUM=False, BLOCK=8192, IS_HIP=quant._is_hip,
+                    num_warps=8, num_stages=1)
+            return Int8PerTokenInput(
+                x=torch.zeros((1,), device=x.device, dtype=out_dt).expand(m, 8192),
+                q=q_out,
+                scale=s_out,
+            )
+        out_mg = torch.empty((m, 8, 1024), device=x.device, dtype=torch.bfloat16)
         if fn_t is not None:
             fn_t(out_gm, out_mg)
         else:
             out_mg.copy_(out_gm[:, :m, :].transpose(0, 1))
-        return out_mg
+        return out_mg if out_dt is torch.bfloat16 else out_mg.to(out_dt)
 
 def can_use_woa_marlin_prequant(
     m, dtype, weight, weight_scale, freqs_cis, positions, groups, rank, rope_dim, output_dtype=None
@@ -284,6 +339,13 @@ def woa_marlin_asm_prequant(
         raise RuntimeError("w4a8_ext.transpose_gm_to_mg_d1024 is unavailable")
     with torch.cuda.device(q_gm.device):
         if m == 0:
+            if prequant_out:
+                from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+                return Int8PerTokenInput(
+                    x=torch.empty((0, 8192), device=q_gm.device, dtype=dtype),
+                    q=torch.empty((0, 8192), device=q_gm.device, dtype=torch.int8),
+                    scale=torch.empty((0, 1), device=q_gm.device, dtype=torch.float32),
+                )
             return torch.empty((0, 8, 1024), device=q_gm.device, dtype=dtype)
         m_pad = q_gm.shape[1]
         w_m = _get_woa_marlin_weight(weight)
@@ -321,6 +383,13 @@ def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions, *, prequant_out
                 x = o.view(o.shape[0], 8, 4096)
                 m = x.shape[0]
                 if m == 0:
+                    if prequant_out:
+                        from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+                        return Int8PerTokenInput(
+                            x=torch.empty((0, 8192), device=o.device, dtype=o.dtype),
+                            q=torch.empty((0, 8192), device=o.device, dtype=torch.int8),
+                            scale=torch.empty((0, 1), device=o.device, dtype=torch.float32),
+                        )
                     return torch.empty((0, 8, 1024), device=o.device, dtype=o.dtype)
                 m_pad = ((m + 255) // 256) * 256
                 freqs_real = torch.view_as_real(freqs_cis).flatten(-2)

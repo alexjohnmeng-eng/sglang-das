@@ -487,7 +487,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._is_pd_prefill:
             if self._draft_is_moe and self._is_context_only_pp_prefill_rank:
                 self.draft_model.prune_to_ctx_projection()
-            elif not self._draft_is_moe:
+            else:
                 self.draft_model.prune_to_ctx_kv_injection()
             if _is_hcu and self._draft_is_moe:
                 self._init_pp_context_feature_indices()

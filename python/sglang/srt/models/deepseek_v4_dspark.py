@@ -1173,6 +1173,51 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         del stage0
         torch.cuda.empty_cache()
 
+    def prune_to_ctx_kv_injection(self) -> None:
+        if vars(self).get("is_lifecycle_only", False):
+            return
+        import gc
+        try:
+            from sglang.kernels.ops.gemm.dsv41_int8 import release_weight_cache
+        except Exception:
+            release_weight_cache = None
+
+        if release_weight_cache is not None:
+            if self.markov_head is not None:
+                mw2 = getattr(self.markov_head, "markov_w2", None)
+                if mw2 is not None and getattr(mw2, "weight", None) is not None:
+                    release_weight_cache(mw2.weight)
+            for stage in self.stages:
+                wo_a = getattr(getattr(stage, "self_attn", None), "wo_a", None)
+                if wo_a is not None and getattr(wo_a, "weight", None) is not None:
+                    release_weight_cache(wo_a.weight)
+
+        pruned_stages = []
+        for idx, stage in enumerate(self.stages):
+            slim_stage = nn.Module()
+            if idx == 0:
+                slim_stage.main_proj = stage.main_proj
+                slim_stage.main_norm = stage.main_norm
+            slim_attn = nn.Module()
+            attn = stage.self_attn
+            slim_attn.wkv = attn.wkv
+            slim_attn.kv_norm = attn.kv_norm
+            slim_attn.layer_id = attn.layer_id
+            slim_attn.eps = attn.eps
+            slim_attn.freqs_cis = attn.freqs_cis
+            slim_stage.self_attn = slim_attn
+            pruned_stages.append(slim_stage)
+
+        old_stages = self.stages
+        self.stages = nn.ModuleList(pruned_stages)
+        self.markov_head = None
+        self.confidence_head = None
+        self.embed_tokens = None
+        self.lm_head = None
+        del old_stages
+        gc.collect()
+        torch.cuda.empty_cache()
+
     def supports_cp_raw_projection(self) -> bool:
         proj = self.stages[0].main_proj
         return (isinstance(proj.quant_method, UnquantizedLinearMethod)

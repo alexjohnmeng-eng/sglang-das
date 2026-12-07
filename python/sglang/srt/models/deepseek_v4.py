@@ -3672,10 +3672,30 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # The original FP32 parameters stay intact for small rows and invariant mode.
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        mega_mhc_covers_all = False
+        if self.hc_pre_from_prev_sublayer:
+            previous_packed = self.ffn_hc.fn_packed
+            previous_attn_packed = self.attn_hc.fn_packed
+            self._init_hyper_connections()
+            if _is_hcu:
+                packed = mhc.prepare_hcu_mega_weight(self.ffn_hc, previous_packed)
+                self.ffn_hc = self.ffn_hc._replace(fn_packed=packed)
+                if os.environ.get("SGLANG_HCU_MEGA_MHC_MOE_POST", "0") == "1":
+                    attn_packed = mhc.prepare_hcu_mega_weight(
+                        self.attn_hc, previous_attn_packed
+                    )
+                    self.attn_hc = self.attn_hc._replace(fn_packed=attn_packed)
+                mega_mhc_covers_all = (
+                    os.environ.get("SGLANG_HCU_MEGA_MHC_STATS_GFX936", "0") == "1"
+                    and self.ffn_hc.fn_packed is not None
+                    and self.attn_hc.fn_packed is not None
+                )
         # Prepare HCU parts after each weight load/update, before graph capture.
+        # Skip redundant TF32x2 + BF16x3 copies when gfx936 Mega-mHC packed weights cover both sublayers.
         # Original FP32 parameters remain the source of truth and fallback.
         if (
             mhc._use_hcu_hc_mix_stats
+            and not mega_mhc_covers_all
             and self.hc_pre_from_prev_sublayer
             and self.hc_attn_fn.shape == (24, 20480)
             and getattr(self.config, "model_type", None) == "deepseek_v41"
@@ -3723,18 +3743,17 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
-        if self.hc_pre_from_prev_sublayer:
-            previous_packed = self.ffn_hc.fn_packed
-            previous_attn_packed = self.attn_hc.fn_packed
-            self._init_hyper_connections()
-            if _is_hcu:
-                packed = mhc.prepare_hcu_mega_weight(self.ffn_hc, previous_packed)
-                self.ffn_hc = self.ffn_hc._replace(fn_packed=packed)
-                if os.environ.get("SGLANG_HCU_MEGA_MHC_MOE_POST", "0") == "1":
-                    attn_packed = mhc.prepare_hcu_mega_weight(
-                        self.attn_hc, previous_attn_packed
-                    )
-                    self.attn_hc = self.attn_hc._replace(fn_packed=attn_packed)
+        if self.hc_pre_from_prev_sublayer and (
+            self._hc_attn_tf32_parts is not None or self._hc_attn_bf16_parts is not None
+        ):
+            self.attn_hc = self.attn_hc._replace(
+                tf32_parts=self._hc_attn_tf32_parts,
+                bf16_parts=self._hc_attn_bf16_parts,
+            )
+            self.ffn_hc = self.ffn_hc._replace(
+                tf32_parts=self._hc_ffn_tf32_parts,
+                bf16_parts=self._hc_ffn_bf16_parts,
+            )
         # The fuse gates and boundaries snapshot load-time facts; weight updates
         # re-run this, so drop them and re-resolve on the next forward.
         self.__dict__.pop("_can_fuse_attn_mhc", None)
