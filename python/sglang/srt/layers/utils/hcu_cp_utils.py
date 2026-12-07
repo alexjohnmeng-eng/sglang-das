@@ -399,12 +399,121 @@ _HCU_IPC_CP_WORKSPACE = None
 _HCU_IPC_CP_FAILED = False
 
 
+def _init_hip_ipc_buffers_collective(group, data_bytes: int, sig_bytes: int, w4a8_ext):
+    """Allocate and exchange HIP-IPC data + signal buffers with collective failure rollback."""
+    import torch.distributed as dist
+    from megamoe import _C
+
+    world_size = group.world_size
+    rank = group.rank_in_group
+    cpu_group = group.cpu_group
+
+    buf_tensor = None
+    buf_ptr = 0
+    buf_handle = None
+    peer_ptrs = None
+    sig_ptr = 0
+    sig_handle = None
+    sig_ptrs = None
+
+    def _cleanup():
+        nonlocal buf_tensor
+        if sig_ptrs is not None:
+            remote = [p for i, p in enumerate(sig_ptrs) if i != rank and p]
+            if remote:
+                try:
+                    _C.close_hip_ipc_handles(remote)
+                except Exception:
+                    pass
+        if peer_ptrs is not None:
+            remote = [p for i, p in enumerate(peer_ptrs) if i != rank and p]
+            if remote:
+                try:
+                    _C.close_hip_ipc_handles(remote)
+                except Exception:
+                    pass
+        try:
+            dist.barrier(group=cpu_group)
+        except Exception:
+            pass
+        buf_tensor = None
+        if sig_ptr:
+            try:
+                _C.free_hip_ipc_signal_buffer(sig_ptr)
+            except Exception:
+                pass
+        if buf_ptr:
+            try:
+                _C.free_hip_ipc_buffer(buf_ptr)
+            except Exception:
+                pass
+
+    # Step 1: allocate local data buffer
+    err = None
+    try:
+        buf_tensor, buf_ptr, buf_handle = _C.allocate_hip_ipc_buffer(data_bytes)
+    except Exception as exc:
+        err = f"rank {rank} allocate_hip_ipc_buffer: {exc}"
+    gathered = [None] * world_size
+    dist.all_gather_object(gathered, (buf_handle, err), group=cpu_group)
+    errs = [e for _, e in gathered if e is not None]
+    if errs:
+        _cleanup()
+        raise RuntimeError("; ".join(errs))
+    handles = [h for h, _ in gathered]
+
+    # Step 2: open peer data handles
+    err = None
+    try:
+        peer_ptrs = _C.open_hip_ipc_handles(handles, rank)
+        peer_ptrs[rank] = buf_ptr
+    except Exception as exc:
+        err = f"rank {rank} open_hip_ipc_handles(data): {exc}"
+    open_errs = [None] * world_size
+    dist.all_gather_object(open_errs, err, group=cpu_group)
+    errs = [e for e in open_errs if e is not None]
+    if errs:
+        _cleanup()
+        raise RuntimeError("; ".join(errs))
+
+    # Step 3: allocate and zero local signal buffer
+    err = None
+    try:
+        sig_ptr, sig_handle = _C.allocate_hip_ipc_signal_buffer(sig_bytes)
+        w4a8_ext.ipc_zero_ptr(sig_ptr, sig_bytes)
+    except Exception as exc:
+        err = f"rank {rank} allocate_hip_ipc_signal_buffer: {exc}"
+    gathered_sig = [None] * world_size
+    dist.all_gather_object(gathered_sig, (sig_handle, err), group=cpu_group)
+    errs = [e for _, e in gathered_sig if e is not None]
+    if errs:
+        _cleanup()
+        raise RuntimeError("; ".join(errs))
+    sig_handles = [h for h, _ in gathered_sig]
+
+    # Step 4: open peer signal handles
+    err = None
+    try:
+        sig_ptrs = _C.open_hip_ipc_handles(sig_handles, rank)
+        sig_ptrs[rank] = sig_ptr
+    except Exception as exc:
+        err = f"rank {rank} open_hip_ipc_handles(sig): {exc}"
+    sig_open_errs = [None] * world_size
+    dist.all_gather_object(sig_open_errs, err, group=cpu_group)
+    errs = [e for e in sig_open_errs if e is not None]
+    if errs:
+        _cleanup()
+        raise RuntimeError("; ".join(errs))
+
+    torch.cuda.synchronize()
+    dist.barrier(group=cpu_group)
+    return buf_tensor, peer_ptrs, sig_ptrs, sig_ptr
+
+
 class _HcuIpcCpWorkspace:
     """Static ping-pong HIP-IPC workspace for single-node 8-rank CP AllGather+Interleave."""
 
     def __init__(self, cp_group, slot_bytes: int):
-        import torch.distributed as dist
-        from megamoe import _C
         from megamoe.dcu_megamoe_opt import w4a8_ext
 
         self._ext = w4a8_ext
@@ -414,23 +523,9 @@ class _HcuIpcCpWorkspace:
         self.slot_bytes = slot_bytes
         self.seq_id = 0
 
-        self.buf_tensor, buf_ptr, buf_handle = _C.allocate_hip_ipc_buffer(2 * slot_bytes)
-        handles = [None] * self.cp_size
-        dist.all_gather_object(handles, buf_handle, group=cp_group.cpu_group)
-        peer_ptrs = _C.open_hip_ipc_handles(handles, self.cp_rank)
-        peer_ptrs[self.cp_rank] = buf_ptr
-
-        sig_bytes = 256
-        sig_ptr, sig_handle = _C.allocate_hip_ipc_signal_buffer(sig_bytes)
-        w4a8_ext.ipc_zero_ptr(sig_ptr, sig_bytes)
-        sig_handles = [None] * self.cp_size
-        dist.all_gather_object(sig_handles, sig_handle, group=cp_group.cpu_group)
-        sig_ptrs = _C.open_hip_ipc_handles(sig_handles, self.cp_rank)
-        sig_ptrs[self.cp_rank] = sig_ptr
-
-        torch.cuda.synchronize()
-        dist.barrier(group=cp_group.cpu_group)
-
+        self.buf_tensor, peer_ptrs, sig_ptrs, sig_ptr = _init_hip_ipc_buffers_collective(
+            cp_group, 2 * slot_bytes, 256, w4a8_ext
+        )
         dev = self.buf_tensor.device
         self._peer_ptrs_raw = peer_ptrs
         self._sig_ptrs_raw = sig_ptrs
@@ -448,16 +543,18 @@ class _HcuIpcCpWorkspace:
         in_arg = (
             input_tensor
             if (
-                input_tensor.is_contiguous()
-                or (
-                    input_tensor.ndim == 2
-                    and input_tensor.stride(1) == 1
-                    and input_tensor.stride(0) >= input_tensor.shape[1]
-                    and ((input_tensor.stride(0) * input_tensor.element_size()) & 3) == 0
-                    and (input_tensor.data_ptr() & 3) == 0
+                (input_tensor.data_ptr() & 3) == 0
+                and (
+                    input_tensor.is_contiguous()
+                    or (
+                        input_tensor.ndim == 2
+                        and input_tensor.stride(1) == 1
+                        and input_tensor.stride(0) >= input_tensor.shape[1]
+                        and ((input_tensor.stride(0) * input_tensor.element_size()) & 3) == 0
+                    )
                 )
             )
-            else input_tensor.contiguous()
+            else input_tensor.clone(memory_format=torch.contiguous_format)
         )
         self._ext.ipc_cp_all_gather(
             in_arg,
@@ -520,8 +617,6 @@ class _HcuIpcEmbedWorkspace:
     """Static HIP-IPC workspace for direct 8-rank VocabParallelEmbedding ReduceScatter."""
 
     def __init__(self, tp_group, buf_bytes: int):
-        import torch.distributed as dist
-        from megamoe import _C
         from megamoe.dcu_megamoe_opt import w4a8_ext
 
         self._ext = w4a8_ext
@@ -530,23 +625,9 @@ class _HcuIpcEmbedWorkspace:
         self.buf_bytes = buf_bytes
         self.seq_id = 0
 
-        self.buf_tensor, buf_ptr, buf_handle = _C.allocate_hip_ipc_buffer(buf_bytes)
-        handles = [None] * self.tp_size
-        dist.all_gather_object(handles, buf_handle, group=tp_group.cpu_group)
-        peer_ptrs = _C.open_hip_ipc_handles(handles, self.tp_rank)
-        peer_ptrs[self.tp_rank] = buf_ptr
-
-        sig_bytes = 256
-        sig_ptr, sig_handle = _C.allocate_hip_ipc_signal_buffer(sig_bytes)
-        w4a8_ext.ipc_zero_ptr(sig_ptr, sig_bytes)
-        sig_handles = [None] * self.tp_size
-        dist.all_gather_object(sig_handles, sig_handle, group=tp_group.cpu_group)
-        sig_ptrs = _C.open_hip_ipc_handles(sig_handles, self.tp_rank)
-        sig_ptrs[self.tp_rank] = sig_ptr
-
-        torch.cuda.synchronize()
-        dist.barrier(group=tp_group.cpu_group)
-
+        self.buf_tensor, peer_ptrs, sig_ptrs, sig_ptr = _init_hip_ipc_buffers_collective(
+            tp_group, buf_bytes, 256, w4a8_ext
+        )
         dev = self.buf_tensor.device
         self._peer_ptrs_raw = peer_ptrs
         self._sig_ptrs_raw = sig_ptrs

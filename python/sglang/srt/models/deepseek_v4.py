@@ -4739,7 +4739,10 @@ class DeepseekV4Model(nn.Module):
             attn_backend.tail_source_kv_layer_id = None
         skip_mid_chunk_post = (
             skipped_late_layers
+            and tail is None
             and self.pp_group.world_size == 1
+            and not is_cp_v2_active(forward_batch)
+            and forward_batch.forward_mode.is_extend_without_speculative()
             and not forward_batch.encoder_swa_replay
             and not forward_batch.return_logprob
             and getattr(forward_batch, "pd_hidden_capture_layer_ids", None) is None
@@ -5321,6 +5324,13 @@ class DeepseekV4Model(nn.Module):
                     return_logprob=forward_batch.return_logprob,
                     internal_capture=getattr(forward_batch, "pd_hidden_capture_layer_ids", None) is not None,
                     capture_ids_match=tuple(dspark_layers_to_capture) == self._dspark_cp_raw_capture_ids,
+                    equal_full=(
+                        forward_batch.input_ids.shape[0] == packed_local.shape[0] * self.cp_size
+                        and all(
+                            int(n) == packed_local.shape[0]
+                            for n in (getattr(forward_batch.attn_cp_metadata, "per_rank_actual_token", None) or ())
+                        )
+                    ),
                 )
                 if can_project_cp_context(facts):
                     pd_aux_hidden = project_and_gather(

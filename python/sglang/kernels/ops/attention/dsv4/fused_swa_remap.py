@@ -14,7 +14,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 
 @triton.jit
 def _fused_kernel(out_ptr, fp8_ptr, bf16_ptr, u8_ptr, ids_ptr, pages_ptr,
-                  n_tokens, n_pages: tl.constexpr, max_pages, out_stride,
+                  n_tokens, n_pages, max_pages, out_stride,
                   BYTES_PER_PAGE: tl.constexpr, PAGE_SIZE: tl.constexpr,
                   NOPE_ROPE_BYTES: tl.constexpr, S_OFFSET_BYTES: tl.constexpr,
                   DIM_NOPE: tl.constexpr, DIM_ROPE: tl.constexpr,
@@ -26,7 +26,7 @@ def _fused_kernel(out_ptr, fp8_ptr, bf16_ptr, u8_ptr, ids_ptr, pages_ptr,
     page = safe_loc // PAGE_SIZE
     off = safe_loc % PAGE_SIZE
     lo = tl.full((BLOCK_ROWS,), 0, tl.int32)
-    hi = tl.full((BLOCK_ROWS,), n_pages, tl.int32)
+    hi = tl.zeros((BLOCK_ROWS,), tl.int32) + n_pages
     for _ in tl.static_range(SEARCH_STEPS):
         mid = (lo + hi) // 2
         active = lo < hi

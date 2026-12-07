@@ -24,7 +24,7 @@ project_and_gather = contract.project_and_gather
 def accepted():
     return CPProjectionFacts(True, True, True, True, True, True, 1, 8,
                              False, False, False, True, False, False,
-                             2048, 15360, 3, 3, 5120, True, False, True, True)
+                             2048, 15360, 3, 3, 5120, True, False, True, True, True)
 
 
 class FakeTensor:
@@ -55,10 +55,10 @@ class TestProjectionContract(unittest.TestCase):
         changes = dict(enabled=False, hip=False, gfx936=False, prefill=False,
                        pure_extend=False, full_capture=False, pp_size=2, cp_size=4,
                        cp_v2=True, tbo=True, capturing=True, round_robin=False,
-                       tail=True, gather_index=True, local_rows=1024,
+                       tail=True, gather_index=True, local_rows=128,
                        feature_width=10240, features=2, expected_features=2,
                        hidden=4096, bf16=False, return_logprob=True,
-                       capture_ids_match=False)
+                       capture_ids_match=False, equal_full=False)
         for field, value in changes.items():
             with self.subTest(field=field):
                 self.assertFalse(can_project_cp_context(replace(good, **{field: value})))

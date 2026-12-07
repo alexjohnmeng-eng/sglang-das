@@ -64,6 +64,8 @@ def can_use_woa_int8(x, weight, weight_scale, groups, rank, output_dtype=None):
 
 def woa_int8(x, weight, weight_scale):
     """Keep the service quantizer, M_TILE2048 budget and BF16 rounding."""
+    if getattr(weight, "_woa_marlin_packed", False):
+        raise RuntimeError("wo_a weight was packed in-place for Marlin ASM; Triton fallback is invalid")
     if not can_use_woa_int8(x, weight, weight_scale, 8, 1024):
         raise ValueError("unsupported experimental wo_a tensors")
     from sglang.kernels.ops.quantization import int8_kernel as quant
@@ -300,7 +302,11 @@ def woa_marlin_asm_prequant(
             q_out = torch.empty((m, 8192), device=q_gm.device, dtype=torch.int8)
             s_out = torch.empty((m, 1), device=q_gm.device, dtype=torch.float32)
             fn_tq(out_gm, q_out, s_out)
-            return Int8PerTokenInput(x=out_gm.view(-1, 8192)[:m], q=q_out, scale=s_out)
+            return Int8PerTokenInput(
+                x=torch.zeros((1,), device=q_gm.device, dtype=dtype).expand(m, 8192),
+                q=q_out,
+                scale=s_out,
+            )
         out_mg = torch.empty((m, 8, 1024), device=q_gm.device, dtype=dtype)
         fn_t(out_gm, out_mg)
         return out_mg
@@ -337,10 +343,16 @@ def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions, *, prequant_out
                     q_out = torch.empty((m, 8192), device=o.device, dtype=torch.int8)
                     s_out = torch.empty((m, 1), device=o.device, dtype=torch.float32)
                     fn_tq(out_gm, q_out, s_out)
-                    return Int8PerTokenInput(x=out_gm.view(-1, 8192)[:m], q=q_out, scale=s_out)
+                    return Int8PerTokenInput(
+                        x=torch.zeros((1,), device=o.device, dtype=o.dtype).expand(m, 8192),
+                        q=q_out,
+                        scale=s_out,
+                    )
                 out_mg = torch.empty((m, 8, 1024), device=o.device, dtype=o.dtype)
                 fn_t(out_gm, out_mg)
                 return out_mg
+    if getattr(weight, "_woa_marlin_packed", False):
+        raise RuntimeError("wo_a weight was packed in-place for Marlin ASM; Triton fallback is invalid")
     rope_quant_fn = _get_woa_rope_quant_fn()
     if rope_quant_fn is None:
         raise RuntimeError("w4a8_ext.woa_rope_quant_int8_d4096 is unavailable")

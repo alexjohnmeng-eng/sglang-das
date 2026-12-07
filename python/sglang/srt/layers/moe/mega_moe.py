@@ -1057,14 +1057,24 @@ def _run_mega_routed(
                 expert_location_dispatch_info=dispatch_info,
                 **topk_kwargs,
             )
-            if getattr(moe, "is_nextn", False) and moe.config.n_routed_experts == 128:
+            _is_draft_hist = bool(getattr(moe, "is_nextn", False))
+            _n_exp_hist = moe.config.n_routed_experts
+            if (_is_draft_hist and _n_exp_hist == 128) or (not _is_draft_hist and _n_exp_hist == 384):
                 _dhist = _get_hcu_decode_eplb_hist_buf(
-                    topk_output.topk_ids.device, True, int(moe.layer_id), 128
+                    topk_output.topk_ids.device, _is_draft_hist, int(moe.layer_id), _n_exp_hist
                 )
                 if _dhist is not None:
-                    _flat_ids = topk_output.topk_ids.reshape(-1)
-                    _valid = (_flat_ids >= 0).to(torch.int32)
-                    _dhist.scatter_add_(0, _flat_ids.clamp(min=0, max=127).to(torch.int64), _valid)
+                    _ids = topk_output.topk_ids
+                    _flat_ids = _ids.reshape(-1)
+                    _mask = (_flat_ids >= 0) & (_flat_ids < _n_exp_hist)
+                    if num_token_non_padded is not None and _ids.ndim == 2:
+                        _row_idx = torch.arange(_ids.shape[0], device=_ids.device).unsqueeze(1)
+                        _mask = _mask & (_row_idx < num_token_non_padded).expand_as(_ids).reshape(-1)
+                    _dhist.scatter_add_(
+                        0,
+                        _flat_ids.clamp(min=0, max=_n_exp_hist - 1).to(torch.int64),
+                        _mask.to(torch.int32),
+                    )
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
     else:
@@ -1136,10 +1146,12 @@ def _get_hcu_decode_eplb_hist_buf(device: torch.device, is_draft: bool, layer_id
     dump_dir = os.environ.get("SGLANG_HCU_DUMP_DECODE_EPLB_HIST", "").strip()
     if not dump_dir:
         return None
+    if layer_id < 0:
+        return None
     key = ("draft" if is_draft else "target", device.index)
     buf = _HCU_DECODE_EPLB_HIST_STATE.get(key)
     if buf is None:
-        num_layers = 3 if is_draft else 40
+        num_layers = max(3 if is_draft else 43, layer_id + 1)
         buf = torch.zeros((num_layers, num_experts), dtype=torch.int32, device=device)
         _HCU_DECODE_EPLB_HIST_STATE[key] = buf
         if not _HCU_DECODE_EPLB_HIST_REGISTERED:
@@ -1172,8 +1184,12 @@ def _get_hcu_decode_eplb_hist_buf(device: torch.device, is_draft: bool, layer_id
                 signal.signal(signal.SIGUSR2, _dump_hists)
             except Exception:
                 pass
-    idx = layer_id % buf.size(0)
-    return buf[idx]
+    if layer_id >= buf.size(0):
+        new_buf = torch.zeros((layer_id + 1, num_experts), dtype=torch.int32, device=device)
+        new_buf[:buf.size(0)].copy_(buf)
+        _HCU_DECODE_EPLB_HIST_STATE[key] = new_buf
+        buf = new_buf
+    return buf[layer_id]
 
 
 def run_mega_routed_experts(
@@ -1645,7 +1661,7 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         else get_global_expert_location_metadata()
     )
     if metadata is not None:
-        if os.environ.get("SGLANG_HCU_W4A8_EPLB_RANK_PARTIALS", "0") == "1":
+        if masked_decode or os.environ.get("SGLANG_HCU_W4A8_EPLB_RANK_PARTIALS", "0") == "1":
             groups = None
         else:
             logical_experts = metadata.num_logical_experts

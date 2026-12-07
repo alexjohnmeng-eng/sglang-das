@@ -245,6 +245,8 @@ def _algorithm_config(path):
 
 
 def _project_unpacked(x, w, s, groups, rank, *, output_dtype=None, tile_n=None, group_major=False, algo_rank=None, prequant_out=False, prequant_in=None):
+    if getattr(w, "_woa_marlin_packed", False):
+        raise RuntimeError("wo_a weight was packed in-place for Marlin ASM; plain fallback is invalid")
     if prequant_in is not None:
         q_pre, xs_pre = prequant_in
         if (
@@ -338,6 +340,7 @@ def woa_pitch(m):
 
 
 def _pack(w,g,n,k,batches,lda,astride):
+ if getattr(w,'_woa_marlin_packed',False):raise RuntimeError('wo_a weight was packed in-place for Marlin ASM; BLASLt fallback is invalid')
  key=(w.device.index,w.data_ptr(),tuple(w.shape),_version(w),g,n,k,batches,lda,astride)
  with _lock:
   found=_packs.get(key)
@@ -381,7 +384,7 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  if prequant_in is not None:
   q_pre,xs_pre=prequant_in
   m,g_in,k=q_pre.shape;g=groups;n=rank;role=_role(g,n,k);dt=output_dtype or torch.bfloat16;dev=q_pre.device;in_dt=q_pre.dtype
-  if role!='wo_a' or g_in!=g or q_pre.dtype!=torch.int8 or xs_pre.dtype!=torch.float32 or w.shape!=(g*n,k) or w.dtype!=torch.int8 or s.shape!=(g*n,1) or s.dtype!=torch.float32 or not w.is_contiguous() or not s.is_contiguous() or dev!=w.device or dev!=s.device or xs_pre.device!=dev:raise ValueError('Invalid prequantized INT8 projection tensors')
+  if role!='wo_a' or g_in!=g or q_pre.dtype!=torch.int8 or xs_pre.dtype!=torch.float32 or xs_pre.shape not in ((m,g),(m,g,1)) or w.shape!=(g*n,k) or w.dtype!=torch.int8 or s.shape!=(g*n,1) or s.dtype!=torch.float32 or not w.is_contiguous() or not s.is_contiguous() or dev!=w.device or dev!=s.device or xs_pre.device!=dev:raise ValueError('Invalid prequantized INT8 projection tensors')
   if dt not in (torch.bfloat16,torch.float16,torch.float32):raise ValueError('Floating output dtype required')
  else:
   k=x.shape[-1];m=x.shape[0];g=groups;n=rank;role=_role(g,n,k);dt=output_dtype or x.dtype;dev=x.device;in_dt=x.dtype
@@ -393,10 +396,11 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  # Quantization reduces across K only; partitioning M keeps all arithmetic intact.
  if prequant_in is None:
   if (os.environ.get('SGLANG_DSV41_WOA_MARLIN_ASM','0')=='1'
-      and role=='wo_a' and not torch.cuda.is_current_stream_capturing()
+      and role=='wo_a' and not prequant_out and not torch.cuda.is_current_stream_capturing()
       and x.dtype is torch.bfloat16 and dt is torch.bfloat16 and 0<=m<=4096):
-   from sglang.kernels.ops.gemm.woa_int8 import woa_marlin_asm
-   return woa_marlin_asm(x,w,s)
+   from sglang.kernels.ops.gemm.woa_int8 import _gfx936,woa_marlin_asm
+   if _gfx936(dev):
+    return woa_marlin_asm(x,w,s)
   m_tile=int(os.environ.get('SGLANG_DSV41_INT8_M_TILE','0'))
   # Opt in only for measured eager CP8 wo_a shapes; keep the original quantizer.
   if (os.environ.get('SGLANG_DSV41_WOA_INT8_FUSED','0')=='1'
@@ -415,8 +419,12 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
     del part
    return y
  # Preserve caller-requested output dtype; default follows activation dtype.
- y=torch.empty((m,g,n),device=dev,dtype=dt)
- if m==0:return y
+ want_prequant_out=(role=='wo_a' and prequant_out and dt==torch.bfloat16 and g==8 and n==1024)
+ if m==0:
+  if want_prequant_out:
+   from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+   return Int8PerTokenInput(x=torch.empty((0,8192),device=dev,dtype=dt),q=torch.empty((0,8192),device=dev,dtype=torch.int8),scale=torch.empty((0,1),device=dev,dtype=torch.float32))
+  return torch.empty((0,g,n),device=dev,dtype=dt)
  batches,lda,astride,pitch,shard=_layout(role,m,g,n,k);packed=_pack(w,g,n,k,batches,lda,astride)
  ops=_load();aid=_algorithms().get('%s:%s:%s:%s:%s:%s:%s'%(role,m,pitch,batches,lda,astride,int(shard)),'')
  key=(w.device.index,m,g,n,k,batches,lda,astride,pitch,shard,aid)
@@ -435,6 +443,14 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
   block=triton.next_power_of_2(k)
   quant._per_token_quant_int8[(m*g,)](x,q,xs,None,stride_x=k,stride_xq=pitch,N=k,CAL_SUM=False,BLOCK=block,IS_HIP=quant._is_hip,num_warps=min(max(block//256,1),8),num_stages=1)
  ops.gemm(q,packed,raw,plan)
+ if (not shard) and want_prequant_out:
+  from megamoe.dcu_megamoe_opt import w4a8_ext as _w4a8_sq_ext
+  from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+  q_out=torch.empty((m,8192),device=dev,dtype=torch.int8)
+  s_out=torch.empty((m,1),device=dev,dtype=torch.float32)
+  _w4a8_sq_ext.scale_int32_quant_int8_d8192(raw,xs,s,q_out,s_out)
+  return Int8PerTokenInput(x=torch.zeros((1,),device=dev,dtype=dt).expand(m,8192),q=q_out,scale=s_out)
+ y=torch.empty((m,g,n),device=dev,dtype=dt)
  if shard and dt!=torch.float32:
   _scale_grid[(triton.cdiv(n//batches,2048),m,batches)](raw,xs,s,y,m,n,n//batches,2048,num_warps=4,enable_fp_fusion=False)
  elif shard:
@@ -442,13 +458,6 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
   if schedule is not None:_scheduled_scale(raw,xs,s,y,m,schedule)
   elif m<=5:_scale_grid[(triton.cdiv(n//batches,2048),m,batches)](raw,xs,s,y,m,n,n//batches,2048,num_warps=4,enable_fp_fusion=False)
   else:ops.scale(raw,xs,s,y,g,batches,True,1)
- elif role=='wo_a' and prequant_out and dt==torch.bfloat16 and g==8 and n==1024:
-  from megamoe.dcu_megamoe_opt import w4a8_ext as _w4a8_sq_ext
-  from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
-  q_out=torch.empty((m,8192),device=dev,dtype=torch.int8)
-  s_out=torch.empty((m,1),device=dev,dtype=torch.float32)
-  _w4a8_sq_ext.scale_int32_quant_int8_d8192(raw,xs,s,q_out,s_out)
-  return Int8PerTokenInput(x=y.view(m,8192),q=q_out,scale=s_out)
  elif role=='wo_a' or dt==torch.float16 or (role=='markov_tp8') or (role=='markov_full' and m<=5) or (role=='lm_head' and m>=256):
   sb=2048 if ((role=='wo_a' and m in (16,32,96,128)) or (role=='lm_head' and m>=256) or (role=='markov_tp8' and m>128)) else 1024
   _scale_int32[(triton.cdiv(m*g*n,sb),)](raw,xs,s,y,m,g,n,False,sb,num_warps=8 if sb==2048 else 4,enable_fp_fusion=False)

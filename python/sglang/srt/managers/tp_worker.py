@@ -789,9 +789,16 @@ class TpModelWorker(BaseTpWorker):
         )
         logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
         if logits_output:
-            next_token_ids = self.model_runner.sample(
-                logits_output, batch.split_forward_batch
-            )
+            if not getattr(logits_output, "mid_chunk_skipped", False):
+                next_token_ids = self.model_runner.sample(
+                    logits_output, batch.split_forward_batch
+                )
+            else:
+                next_token_ids = torch.zeros(
+                    len(batch.split_forward_batch.seq_lens),
+                    dtype=torch.long,
+                    device=batch.split_forward_batch.input_ids.device,
+                )
         else:
             next_token_ids = None
         self._maybe_finalize_elastic_cuda_graph_scale()
