@@ -373,11 +373,12 @@ class LPLBSolver:
         # tensor-shape read; scatter_add on the flattened tensor is async
         # and a no-op when topk_ids is empty (DP-attention idle rank case).
         local_counts = torch.zeros(self.num_logical, dtype=torch.int32, device=device)
-        flat_ids = topk_ids.flatten()
+        flat_ids = topk_ids.flatten().long()
+        valid_mask = (flat_ids >= 0) & (flat_ids < self.num_logical)
         local_counts.scatter_add_(
             0,
-            flat_ids.long(),
-            torch.ones_like(flat_ids, dtype=torch.int32),
+            flat_ids.clamp(0, self.num_logical - 1),
+            valid_mask.to(torch.int32),
         )
 
         # Step 2: All-reduce to get global counts across all EP ranks.

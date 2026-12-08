@@ -584,14 +584,7 @@ def try_hcu_ipc_cp_all_gather(
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    rows = input_tensor.shape[0]
-    if rows == 0:
-        return input_tensor.new_empty((0, *input_tensor.shape[1:]))
-    nbytes = input_tensor.nbytes
-    row_bytes = nbytes // rows
     slot_bytes = int(os.getenv("SGLANG_HCU_IPC_CP_SLOT_MB", "24")) * 1024 * 1024
-    if nbytes > slot_bytes or (row_bytes % 4 != 0):
-        return None
     if _HCU_IPC_CP_WORKSPACE is None:
         try:
             cp_group = get_parallel().attn_cp_group
@@ -603,7 +596,12 @@ def try_hcu_ipc_cp_all_gather(
             logger.warning("HCU IPC CP workspace init failed, falling back to NCCL: %s", exc)
             _HCU_IPC_CP_FAILED = True
             return None
-    if nbytes > _HCU_IPC_CP_WORKSPACE.slot_bytes:
+    rows = input_tensor.shape[0]
+    if rows == 0:
+        return input_tensor.new_empty((0, *input_tensor.shape[1:]))
+    nbytes = input_tensor.nbytes
+    row_bytes = nbytes // rows
+    if nbytes > _HCU_IPC_CP_WORKSPACE.slot_bytes or (row_bytes % 4 != 0):
         return None
     return _HCU_IPC_CP_WORKSPACE.all_gather(input_tensor, interleave=interleave)
 
@@ -692,11 +690,7 @@ def try_hcu_ipc_vocab_embed_rs(embed_tokens, input_ids: torch.Tensor, cp_size: i
         or (weight.shape[1] % 8 != 0)
     ):
         return None
-    n_local = input_ids.shape[0] // cp_size
-    out_bytes = n_local * weight.shape[1] * 2
     buf_bytes = int(os.getenv("SGLANG_HCU_IPC_EMBED_BUF_MB", "24")) * 1024 * 1024
-    if out_bytes > buf_bytes:
-        return None
     if _HCU_IPC_EMBED_WORKSPACE is None:
         try:
             tp_group = get_parallel().tp_group
@@ -708,6 +702,8 @@ def try_hcu_ipc_vocab_embed_rs(embed_tokens, input_ids: torch.Tensor, cp_size: i
             logger.warning("HCU IPC embed workspace init failed, falling back to NCCL: %s", exc)
             _HCU_IPC_EMBED_FAILED = True
             return None
+    n_local = input_ids.shape[0] // cp_size
+    out_bytes = n_local * weight.shape[1] * 2
     if out_bytes > _HCU_IPC_EMBED_WORKSPACE.buf_bytes:
         return None
     return _HCU_IPC_EMBED_WORKSPACE.embed_scatter(embed_tokens, input_ids)

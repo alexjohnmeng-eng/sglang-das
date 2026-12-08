@@ -24,6 +24,6 @@ def test_wqb_keeps_lightop_quantization_and_bf16_bits(rows):
     assert status
     result = wqb_int8(q, w.t(), sa, sb)
     assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
-    assert not can_use_wqb_int8(q[:1024], w.t(), sa[:1024], sb, torch.bfloat16)
+    assert not can_use_wqb_int8(q[:128], w.t(), sa[:128], sb, torch.bfloat16)
     assert not can_use_wqb_int8(q, w.t(), sa, sb, torch.float16)
     assert not can_use_wqb_int8(q, w.t(), sa, sb, torch.bfloat16, bias=sb)

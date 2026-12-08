@@ -58,6 +58,7 @@ def _count_logical_experts_kernel(
     topk_ids_ptr,
     counts_ptr,
     num_elements,
+    num_logical,
     topk: tl.constexpr,
     num_token_non_padded_ptr,
     HAS_NUM_TOKEN_NON_PADDED: tl.constexpr,
@@ -68,8 +69,9 @@ def _count_logical_experts_kernel(
     if HAS_NUM_TOKEN_NON_PADDED:
         num_valid_rows = tl.load(num_token_non_padded_ptr)
         mask = mask & ((offsets // topk) < num_valid_rows)
-    logical_ids = tl.load(topk_ids_ptr + offsets, mask=mask, other=0).to(tl.int32)
-    tl.atomic_add(counts_ptr + logical_ids, 1.0, mask=mask)
+    logical_ids = tl.load(topk_ids_ptr + offsets, mask=mask, other=-1).to(tl.int32)
+    valid = mask & (logical_ids >= 0) & (logical_ids < num_logical)
+    tl.atomic_add(counts_ptr + tl.where(valid, logical_ids, 0), 1.0, mask=valid)
 
 
 @triton.jit
@@ -333,6 +335,7 @@ def count_logical_experts(
         topk_ids,
         counts,
         num_elements,
+        counts.numel(),
         topk=topk_ids.shape[1],
         num_token_non_padded_ptr=(
             num_token_non_padded if num_token_non_padded is not None else counts

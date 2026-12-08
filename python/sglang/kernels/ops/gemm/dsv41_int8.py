@@ -340,7 +340,7 @@ def woa_pitch(m):
 
 
 def _pack(w,g,n,k,batches,lda,astride):
- if getattr(w,'_woa_marlin_packed',False):raise RuntimeError('wo_a weight was packed in-place for Marlin ASM; BLASLt fallback is invalid')
+ if getattr(w,'_woa_marlin_packed',False) and getattr(w,'_woa_marlin_version',None)==_version(w):raise RuntimeError('wo_a weight was packed in-place for Marlin ASM; BLASLt fallback is invalid')
  key=(w.device.index,w.data_ptr(),tuple(w.shape),_version(w),g,n,k,batches,lda,astride)
  with _lock:
   found=_packs.get(key)
@@ -441,7 +441,7 @@ def _project_packed(x,w,s,groups,rank,*,output_dtype=None,tile_n=None,group_majo
  raw=torch.empty((m,g,n),device=dev,dtype=torch.int32)
  if prequant_in is not None:
   q,xs=prequant_in
-  if q.stride(1)!=pitch or q.stride(2)!=1:raise ValueError(f'prequant_in pitch mismatch: got {q.stride()}, expected pitch={pitch}')
+  if q.shape!=(m,g,4096) or xs.shape not in ((m,g),(m,g,1)) or q.stride(0)!=g*pitch or q.stride(1)!=pitch or q.stride(2)!=1:raise ValueError(f'prequant_in shape/pitch mismatch: q={tuple(q.shape)} stride={q.stride()} xs={tuple(xs.shape)}, expected m={m} g={g} pitch={pitch}')
  else:
   x=x.contiguous()
   qstorage=torch.empty((m,g,pitch),device=dev,dtype=torch.int8);q=qstorage[:,:,:k];xs=torch.empty((m,g,1),device=dev,dtype=torch.float32)

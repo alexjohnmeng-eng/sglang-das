@@ -177,7 +177,7 @@ def _postprocess_vision_topk(
         weights = torch.cat((routed_weights, weights[:, routed_count:]), dim=-1)
     else:
         indices, weights = routed_ids, routed_weights
-    if num_token_non_padded is not None and (num_shared > 0 or not is_hcu()):
+    if num_token_non_padded is not None and (num_shared > 0 or not is_hcu() or get_moe_a2a_backend().is_megamoe()):
         _mask_topk_ids_padded_region(indices, num_token_non_padded)
         _zero_topk_weights_padded_region(weights, num_token_non_padded)
     if packed_topk is not None:
@@ -250,6 +250,7 @@ def vision_topk(moe, logits, input_ids, num_token_non_padded=None, expert_locati
             bool(config.apply_routed_scaling_factor_on_output),
             hist_buf,
             False,
+            num_token_non_padded,
         )
         return _postprocess_vision_topk(
             moe,

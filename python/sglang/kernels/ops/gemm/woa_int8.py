@@ -64,7 +64,7 @@ def can_use_woa_int8(x, weight, weight_scale, groups, rank, output_dtype=None):
 
 def woa_int8(x, weight, weight_scale):
     """Keep the service quantizer, M_TILE2048 budget and BF16 rounding."""
-    if getattr(weight, "_woa_marlin_packed", False):
+    if is_woa_marlin_packed(weight):
         raise RuntimeError("wo_a weight was packed in-place for Marlin ASM; Triton fallback is invalid")
     if not can_use_woa_int8(x, weight, weight_scale, 8, 1024):
         raise ValueError("unsupported experimental wo_a tensors")
@@ -165,8 +165,26 @@ def _get_woa_gm_fns():
     return _W4A8_WOA_GM_FNS
 
 
+def _woa_weight_version(weight):
+    try:
+        return weight._version
+    except RuntimeError:
+        return -1
+
+
+def is_woa_marlin_packed(weight):
+    return bool(
+        getattr(weight, "_woa_marlin_packed", False)
+        and getattr(weight, "_woa_marlin_version", None) == _woa_weight_version(weight)
+    )
+
+
 def _get_woa_marlin_weight(weight):
-    if not getattr(weight, "_woa_marlin_packed", False):
+    ver = _woa_weight_version(weight)
+    if (
+        not getattr(weight, "_woa_marlin_packed", False)
+        or getattr(weight, "_woa_marlin_version", None) != ver
+    ):
         with torch.no_grad():
             packed = (
                 weight.view(8, 64, 16, 256, 16)
@@ -177,6 +195,7 @@ def _get_woa_marlin_weight(weight):
             weight.copy_(packed)
             del packed
             weight._woa_marlin_packed = True
+            weight._woa_marlin_version = _woa_weight_version(weight)
     return weight.view(8, 64, 65536)
 
 
@@ -359,11 +378,19 @@ def woa_marlin_asm_prequant(
             m_ind,
             {"MODE": 1000},
         )
-        if prequant_out and fn_tq is not None:
+        if prequant_out:
+            from sglang.kernels.ops.quantization import int8_kernel as quant
             from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
             q_out = torch.empty((m, 8192), device=q_gm.device, dtype=torch.int8)
             s_out = torch.empty((m, 1), device=q_gm.device, dtype=torch.float32)
-            fn_tq(out_gm, q_out, s_out)
+            if fn_tq is not None:
+                fn_tq(out_gm, q_out, s_out)
+            else:
+                out_mg_flat = out_gm[:, :m, :].transpose(0, 1).contiguous().view(m, 8192)
+                quant._per_token_quant_int8[(m,)](
+                    out_mg_flat, q_out, s_out, None, stride_x=8192, stride_xq=8192,
+                    N=8192, CAL_SUM=False, BLOCK=8192, IS_HIP=quant._is_hip,
+                    num_warps=8, num_stages=1)
             return Int8PerTokenInput(
                 x=torch.zeros((1,), device=q_gm.device, dtype=dtype).expand(m, 8192),
                 q=q_out,
@@ -407,11 +434,19 @@ def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions, *, prequant_out
                     m_ind,
                     {"MODE": 1000},
                 )
-                if prequant_out and fn_tq is not None:
+                if prequant_out:
+                    from sglang.kernels.ops.quantization import int8_kernel as quant
                     from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
                     q_out = torch.empty((m, 8192), device=o.device, dtype=torch.int8)
                     s_out = torch.empty((m, 1), device=o.device, dtype=torch.float32)
-                    fn_tq(out_gm, q_out, s_out)
+                    if fn_tq is not None:
+                        fn_tq(out_gm, q_out, s_out)
+                    else:
+                        out_mg_flat = out_gm[:, :m, :].transpose(0, 1).contiguous().view(m, 8192)
+                        quant._per_token_quant_int8[(m,)](
+                            out_mg_flat, q_out, s_out, None, stride_x=8192, stride_xq=8192,
+                            N=8192, CAL_SUM=False, BLOCK=8192, IS_HIP=quant._is_hip,
+                            num_warps=8, num_stages=1)
                     return Int8PerTokenInput(
                         x=torch.zeros((1,), device=o.device, dtype=o.dtype).expand(m, 8192),
                         q=q_out,
@@ -420,7 +455,7 @@ def woa_rope_int8(o, weight, weight_scale, freqs_cis, positions, *, prequant_out
                 out_mg = torch.empty((m, 8, 1024), device=o.device, dtype=o.dtype)
                 fn_t(out_gm, out_mg)
                 return out_mg
-    if getattr(weight, "_woa_marlin_packed", False):
+    if is_woa_marlin_packed(weight):
         raise RuntimeError("wo_a weight was packed in-place for Marlin ASM; Triton fallback is invalid")
     rope_quant_fn = _get_woa_rope_quant_fn()
     if rope_quant_fn is None:

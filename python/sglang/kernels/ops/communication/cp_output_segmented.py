@@ -77,7 +77,7 @@ def _save_boundaries(Src, Plan, Saved, WORDS: tl.constexpr, BLOCK: tl.constexpr)
 
 @triton.jit
 def _rotate_segments(Src, Plan, Saved, WORDS: tl.constexpr,
-                     LOCAL: tl.constexpr, CP: tl.constexpr, BLOCK: tl.constexpr):
+                     LOCAL, CP: tl.constexpr, BLOCK: tl.constexpr):
     segment = tl.program_id(0).to(tl.int64)
     columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     current = tl.load(Plan + segment * 3).to(tl.int64)

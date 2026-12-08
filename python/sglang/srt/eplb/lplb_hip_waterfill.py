@@ -91,15 +91,19 @@ def _lplb_waterfill_kernel(
         for i in range(R):
             e = tl.load(rep_log_ptr + i)
             mass = tl.load(counts_ptr + e)
-            if mass > 0:
-                col = tl.load(rep_colrank_ptr + i * C + offs_c)
-                sh = tl.load(share_ptr + i * M + offs_m)
-                per_rank = sh / tl.load(rep_copies_ptr + i * M + offs_m)
-                val = tl.sum(tl.where(col[:, None] == offs_m[None, :], per_rank[None, :], 0.0), axis=1)
-                # Normalise by the poured total, not by mass: level - rest
-                # cancels rank loads of ~1e4 pairs in fp32, which leaves a
-                # small expert's shares off its count by up to ~0.5%.
-                tl.store(out_ptr + e * out_stride + offs_c, val / tl.sum(sh), mask=col >= 0)
+            col = tl.load(rep_colrank_ptr + i * C + offs_c)
+            sh = tl.load(share_ptr + i * M + offs_m)
+            sh_sum = tl.sum(sh)
+            per_rank = sh / tl.load(rep_copies_ptr + i * M + offs_m)
+            val = tl.sum(tl.where(col[:, None] == offs_m[None, :], per_rank[None, :], 0.0), axis=1)
+            # Normalise by the poured total, not by mass: level - rest
+            # cancels rank loads of ~1e4 pairs in fp32, which leaves a
+            # small expert's shares off its count by up to ~0.5%.
+            tl.store(
+                out_ptr + e * out_stride + offs_c,
+                val / tl.maximum(sh_sum, 1.0e-8),
+                mask=(col >= 0) & (mass > 0.0) & (sh_sum > 0.0),
+            )
 
 
 class DeviceWaterfill:
@@ -162,8 +166,8 @@ class DeviceWaterfill:
             G=self.G,
             M=self.M,
             C=self.C,
-            BLOCK_E=triton.next_power_of_2(self.num_logical),
-            BLOCK_S=triton.next_power_of_2(max(self.single_log.numel(), 1)),
+            BLOCK_E=max(triton.next_power_of_2(self.num_logical), 64),
+            BLOCK_S=max(triton.next_power_of_2(max(self.single_log.numel(), 1)), 64),
             num_warps=1,
         )
         return out

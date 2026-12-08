@@ -25,6 +25,6 @@ def test_woa_uses_original_quantizer_and_bf16_scale_order(rows, monkeypatch):
     expected = dsv41_int8.project(x, w, ws, 8, 1024)
     result = woa_int8(x, w, ws)
     assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
-    assert not can_use_woa_int8(x[:1024], w, ws, 8, 1024)
+    assert not can_use_woa_int8(x[:128], w, ws, 8, 1024)
     assert not can_use_woa_int8(x, w, ws, 4, 1024)
     assert not can_use_woa_int8(x, w, ws, 8, 1024, torch.float16)

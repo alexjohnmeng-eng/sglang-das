@@ -1078,8 +1078,11 @@ def _run_mega_routed(
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
     else:
-        # An empty rank still joins the per-layer LPLB count all-reduce.
-        if get_exec().moe.ep_dispatch_algorithm == "lp":
+        # An empty rank still joins the per-layer LPLB count all-reduce when an LP solver is active.
+        from sglang.srt.eplb.lplb_solver import LPLBSolver, get_global_lplb_solver
+
+        _lp_solver = get_global_lplb_solver(moe.layer_id)
+        if get_exec().moe.ep_dispatch_algorithm == "lp" or isinstance(_lp_solver, LPLBSolver):
             moe.topk.empty_topk_output(hidden_states.device, layer_id=moe.layer_id)
         topk_ids = None
         topk_weights = None
